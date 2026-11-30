@@ -400,7 +400,7 @@ export function SubsystemsPage() {
         </div>
 
         <div className={`sub-workspace ${editorOpen ? 'has-editor' : ''}`}>
-          <div className={`sub-card-grid ${editorOpen ? 'is-compact' : ''}`}>
+          <div className="sub-card-grid">
             {filtered.map(item => (
               <article
                 key={item.id}
@@ -476,22 +476,22 @@ export function SubsystemsPage() {
                 </dl>
 
                 <div className="sub-card-footer">
-                  <button type="button" className="app-icon-btn" disabled={testingId === item.id} onClick={() => void testExisting(item)}>
+                  <button type="button" className="app-icon-btn" title="测试连接" disabled={testingId === item.id} onClick={() => void testExisting(item)}>
                     <Wifi size={13} />
                     <span>{testingId === item.id ? '测试中' : '测试连接'}</span>
                   </button>
                   {item.type === 'dify' && (
-                    <button type="button" className="app-icon-btn" disabled={syncingId === item.id} data-testid={`sync-accounts-${item.id}`} onClick={() => void syncExisting(item)}>
+                    <button type="button" className="app-icon-btn" title="同步全量数据" disabled={syncingId === item.id} data-testid={`sync-accounts-${item.id}`} onClick={() => void syncExisting(item)}>
                       <Users size={13} />
                       <span>{syncingId === item.id ? '同步中' : '同步全量数据'}</span>
                     </button>
                   )}
-                  <button type="button" className="app-icon-btn" onClick={() => startEdit(item)}>
+                  <button type="button" className="app-icon-btn" title="编辑" onClick={() => startEdit(item)}>
                     <Pencil size={13} />
                     <span>编辑</span>
                   </button>
                   {!item.isDefault && (
-                    <button type="button" className="app-icon-btn" onClick={() => void setAsDefault(item)}>
+                    <button type="button" className="app-icon-btn" title="设为主用" onClick={() => void setAsDefault(item)}>
                       <Star size={13} />
                       <span>设为主用</span>
                     </button>
@@ -499,6 +499,7 @@ export function SubsystemsPage() {
                   <button
                     type="button"
                     className="app-icon-btn sub-del-btn"
+                    title={`移除 ${item.name}`}
                     aria-label={`移除 ${item.name}`}
                     onClick={() => void removeItem(item)}
                   >
