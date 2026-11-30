@@ -1,4 +1,5 @@
 import {check} from '../../../../runtime/http.mjs'
+import {matchesOrganization, organizationLineage} from '../../../../runtime/organization-lineage.mjs'
 
 const usageMethods = ['检索使用', '编排绑定']
 const sharedStatuses = new Set(['shared', 'published', 'approved', '已分享', '已发布'])
@@ -64,12 +65,14 @@ function applyCatalog(entry, item) {
 export function knowledgeWarehouseReport({
   query,
   identity,
+  organizations = [],
   applications = [],
   catalogItems = null,
   now = Date.now(),
 }) {
   check(identity?.account, 403, 'ACCESS_DENIED')
   const staff = identity.roles?.includes('admin') || identity.roles?.includes('operator')
+  const lineage = organizationLineage(identity.org, organizations)
   const entries = new Map()
 
   for (const item of catalogItems ?? []) {
@@ -146,7 +149,7 @@ export function knowledgeWarehouseReport({
     if (entry.unavailableStatus) return false
     if (entry.ownerAccount === identity.account) return true
     if (entry.shareMode === '共享目录') return true
-    if (entry.shareMode === '指定组织' && entry.targetOrgs.includes(identity.org)) return true
+    if (entry.shareMode === '指定组织' && matchesOrganization(entry.targetOrgs, lineage)) return true
     if (entry.shareMode === '指定人员' && entry.targetAccounts.includes(identity.account)) return true
     return [...entry.bindings.values()].includes(identity.account)
   }
@@ -155,7 +158,7 @@ export function knowledgeWarehouseReport({
   if (!staff) {
     visible = visible.filter(entry => {
       if (entry.unavailableStatus) return false
-      if (entry.boundaryOrgs.length && !entry.boundaryOrgs.includes(identity.org) && entry.ownerAccount !== identity.account) return false
+      if (entry.boundaryOrgs.length && !matchesOrganization(entry.boundaryOrgs, lineage) && entry.ownerAccount !== identity.account) return false
       return true
     })
   }

@@ -34,6 +34,7 @@ export async function routeKnowledgeWarehouse(services) {
     query: new URL(req.url, 'http://localhost').searchParams,
     now: (options.now ?? Date.now)(),
     identity,
+    organizations: services.listOrgs(),
     applications: applications.records(),
     catalogItems: await readCatalog(cap, headers),
   })

@@ -1,4 +1,6 @@
 import {check, json, id} from '../../../../runtime/http.mjs'
+import {matchesOrganization, organizationLineage} from '../../../../runtime/organization-lineage.mjs'
+import {fetchOrgItems} from '../../../platform/catalog/public.mjs'
 import {fetchDifyDocumentSegments, getDifyDatasetDetail, getDifyDatasetDetailWithFallback} from '../adapters/dify-datasets.mjs'
 import {fetchRagflowDocumentChunks, getRagflowDatasetDetail, getRagflowExternalEndpoint} from '../adapters/ragflow-datasets.mjs'
 import {diffDocuments, isUnexpiredBinding, resolveBindingVariant, sha256Hex} from '../adapters/knowledge-store.mjs'
@@ -10,55 +12,9 @@ async function fetchLiveDataset(dataset, clients) {
   return getDifyDatasetDetailWithFallback(dataset.sourceResourceId, dataset.sourceScopeId, {clients, fallbackDataset: dataset})
 }
 
-async function fetchOrgItems(clients) {
-  if (!clients?.management) return []
-  try {
-    const res = await clients.management('/organizations')
-    if (!res.ok) return []
-    const data = await res.json()
-    return Array.isArray(data?.items) ? data.items : []
-  } catch {
-    return []
-  }
-}
-
-function orgMatchesBoundary(userOrg, boundaryList, orgItems) {
-  const list = Array.isArray(boundaryList) ? boundaryList.filter(Boolean) : []
-  if (list.length === 0 || !userOrg) return true
-  if (list.includes(userOrg) || list.includes('全员') || list.includes('全部')) return true
-  if (!Array.isArray(orgItems) || orgItems.length === 0) return false
-  const byId = new Map()
-  const byName = new Map()
-  const addByName = (key, node) => {
-    if (!key) return
-    const arr = byName.get(key) ?? []
-    arr.push(node)
-    byName.set(key, arr)
-  }
-  for (const node of orgItems) {
-    if (!node) continue
-    const nid = node.orgId || node.id
-    if (nid) byId.set(nid, node)
-    if (node.name) addByName(node.name, node)
-    if (Array.isArray(node.aliases)) {
-      for (const a of node.aliases) addByName(a, node)
-    }
-  }
-  const starts = [...(byName.get(userOrg) ?? []), ...(byId.has(userOrg) ? [byId.get(userOrg)] : [])]
-  for (const start of starts) {
-    let cur = start
-    const visited = new Set()
-    while (cur) {
-      const cid = cur.orgId || cur.id || cur.name
-      if (visited.has(cid)) break
-      visited.add(cid)
-      if (cur.name && list.includes(cur.name)) return true
-      if (cid && list.includes(cid)) return true
-      if (Array.isArray(cur.aliases) && cur.aliases.some(a => list.includes(a))) return true
-      cur = cur.parentId ? byId.get(cur.parentId) : null
-    }
-  }
-  return false
+function orgMatchesBoundary(userOrg, boundaryList, lineage) {
+  return !Array.isArray(boundaryList) || !boundaryList.length || !userOrg || boundaryList.includes('全员') ||
+    boundaryList.includes('全部') || matchesOrganization(boundaryList, lineage)
 }
 
 async function fetchKeywordRules(clients) {
@@ -221,7 +177,7 @@ export async function kb03Candidates(ctx) {
   const limit = Math.min(Math.max(Number(query.get('limit') ?? 50) || 50, 1), 100)
   const account = identity?.account ?? ''
   const org = identity?.org ?? ''
-  const orgItems = await fetchOrgItems(clients)
+  const lineage = organizationLineage(org, await fetchOrgItems(clients))
 
   const rows = openLedger('datasets')
     .all()
@@ -230,11 +186,11 @@ export async function kb03Candidates(ctx) {
       if (row.status === '已纳管' && row.ownerAccount !== account) return false
       if (row.status === '已发布') {
         const boundary = row.boundaryOrgs ?? []
-        if (boundary.length > 0 && org && !orgMatchesBoundary(org, boundary, orgItems) && row.ownerAccount !== account) return false
+        if (boundary.length > 0 && org && !orgMatchesBoundary(org, boundary, lineage) && row.ownerAccount !== account) return false
         if (row.shareMode === '指定人员' && !(row.targetAccounts ?? []).includes(account) && row.ownerAccount !== account) {
           return false
         }
-        if (row.shareMode === '指定组织' && org && !orgMatchesBoundary(org, row.targetOrgs ?? [], orgItems) && row.ownerAccount !== account) {
+        if (row.shareMode === '指定组织' && org && !orgMatchesBoundary(org, row.targetOrgs ?? [], lineage) && row.ownerAccount !== account) {
           return false
         }
       }
@@ -290,13 +246,13 @@ export async function kb03Context(ctx) {
     check(dataset.ownerAccount === account, 403, 'PRIVATE_DATASET_NOT_OWNED', '仅知识库所有者可绑定私有知识库')
   }
 
-  const orgItems = await fetchOrgItems(clients)
+  const lineage = organizationLineage(org, await fetchOrgItems(clients))
   const boundaryOrgs = dataset.boundaryOrgs?.length ? dataset.boundaryOrgs : [org || '默认组织']
   const boundaryMatched =
     !isPublished ||
     dataset.ownerAccount === account ||
     !org ||
-    orgMatchesBoundary(org, boundaryOrgs, orgItems)
+    orgMatchesBoundary(org, boundaryOrgs, lineage)
 
   const variant = resolveBindingVariant(dataset.sourceSystem, dataset.sourceScopeId, workspaceId)
   const fields = {
