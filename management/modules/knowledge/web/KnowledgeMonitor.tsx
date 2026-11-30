@@ -25,6 +25,9 @@ type SecurityAudit = {
 }
 
 type TaskItem = {
+  rowKey: string
+  sharingStatus: string
+  relatedTickets: { ticketNo: string; applicant: string; status: string; actions: string[]; executionStatus: string }[]
   taskId: string
   source: string
   datasetName: string
@@ -35,7 +38,7 @@ type TaskItem = {
   duration: string
   status: string
   ticketNo: string
-  updatedAt: string
+  updatedAt: string | null
 }
 
 type KnowledgeMonitorModel = {
@@ -202,7 +205,7 @@ export function KnowledgeMonitor({
       </section>
 
       <section className="panel chart-panel" data-testid="knowledge-build" style={{ marginBottom: 16 }}>
-        <div className="panel-title"><div><h3>构建过程监控</h3><p>构建任务趋势按所选时间窗统计，下面的表跟踪每个构建任务。</p></div></div>
+        <div className="panel-title"><div><h3>构建过程监控</h3><p>构建任务趋势按所选时间窗统计，台账按知识库列出归属、分享状态和关联工单。</p></div></div>
         <div className="chart-body" style={{ height: 220 }}>
           <ResponsiveContainer width="100%" height="100%">
             <LineChart data={data?.trend || []} margin={{ top: 10, right: 12, left: -20, bottom: 0 }}>
@@ -221,7 +224,7 @@ export function KnowledgeMonitor({
           <h3>知识库台账与构建任务追踪 ({data?.tasks.total ?? 0})</h3>
           <form onSubmit={event => { event.preventDefault(); setKeyword(queryInput.trim()); setPage(1) }} style={{ display: 'flex', gap: 6 }}>
             <div style={{ position: 'relative' }}>
-              <input aria-label="搜索构建任务" placeholder="搜索知识库、所有者、组织或工单..." value={queryInput} onChange={event => setQueryInput(event.target.value)} style={{ padding: '6px 12px 6px 28px', fontSize: 12, borderRadius: 6, border: '1px solid #d1d5db', width: 240 }} />
+              <input aria-label="搜索构建任务" placeholder="搜索知识库、所有者、申请人或工单…" value={queryInput} onChange={event => setQueryInput(event.target.value)} style={{ padding: '6px 12px 6px 28px', fontSize: 12, borderRadius: 6, border: '1px solid #d1d5db', width: 240 }} />
               <Search size={14} style={{ position: 'absolute', left: 8, top: '50%', transform: 'translateY(-50%)', color: '#9ca3af' }} />
             </div>
             <button type="submit" className="secondary-button" style={{ padding: '6px 12px', fontSize: 12 }}>搜索</button>
@@ -229,21 +232,36 @@ export function KnowledgeMonitor({
         </div>
         <div className="table-wrap">
           <table data-testid="knowledge-tasks-table">
-            <thead><tr><th>任务 / 知识库 ID</th><th>来源系统</th><th>知识库名称</th><th>所有者</th><th>所属组织</th><th>当前阶段</th><th>进度</th><th>持续时长</th><th>状态</th><th>关联工单</th><th>操作</th></tr></thead>
+            <thead><tr><th>任务 / 知识库 ID</th><th>来源系统</th><th>知识库名称</th><th>所有者</th><th>所属组织</th><th>分享状态</th><th>构建阶段</th><th>进度</th><th>持续时长</th><th>构建状态</th><th>关联工单</th></tr></thead>
             <tbody>
               {data && data.tasks.items.length > 0 ? data.tasks.items.map(row => (
-                <tr key={row.taskId}>
+                <tr key={row.rowKey}>
                   <td style={{ fontFamily: 'monospace' }}>{row.taskId}</td>
                   <td>{row.source}</td>
                   <td style={{ fontWeight: 500 }}>{row.datasetName}</td>
                   <td>{row.ownerName || '—'}</td>
                   <td>{row.org || '待归属'}</td>
+                  <td>{row.sharingStatus}</td>
                   <td>{row.stage}</td>
                   <td>{row.progress}</td>
                   <td>{row.duration || '未采集'}</td>
                   <td>{row.status}</td>
-                  <td style={{ fontFamily: 'monospace' }}>{row.ticketNo}</td>
-                  <td>{onWorkOrder && <button className="row-action" onClick={() => onWorkOrder(`知识库任务 · ${row.datasetName} (${row.ticketNo})`)}>打开工单 <ArrowRight size={12} /></button>}</td>
+                  <td>
+                    {row.relatedTickets.length ? <details>
+                      <summary style={{ cursor: 'pointer' }}>{row.relatedTickets.length} 张工单</summary>
+                      <ul>{row.relatedTickets.map(ticket => (
+                        <li key={ticket.ticketNo}>
+                          {onWorkOrder
+                            ? <button className="row-action" onClick={() => onWorkOrder(`知识库工单 · ${row.datasetName} (${ticket.ticketNo})`)}>{ticket.ticketNo}</button>
+                            : ticket.ticketNo}
+                          <div>申请人 {ticket.applicant} · {ticket.status}</div>
+                          {ticket.actions.length > 0 && <div>处置动作 {ticket.actions.join('、')}</div>}
+                          {ticket.executionStatus === 'succeeded' && <div>执行成功</div>}
+                          {ticket.executionStatus === 'failed' && <div>执行失败</div>}
+                        </li>
+                      ))}</ul>
+                    </details> : '—'}
+                  </td>
                 </tr>
               )) : <tr><td colSpan={11}>{loading ? '正在加载数据...' : '当前筛选条件下暂无知识库记录'}</td></tr>}
             </tbody>
@@ -251,7 +269,7 @@ export function KnowledgeMonitor({
         </div>
         {totalPages > 1 && (
           <div className="pagination" style={{ display: 'flex', justifyContent: 'space-between', padding: '12px 16px' }}>
-            <span>共 {data?.tasks.total ?? 0} 条任务，第 {page} / {totalPages} 页</span>
+            <span>共 {data?.tasks.total ?? 0} 条知识库记录，第 {page} / {totalPages} 页</span>
             <div style={{ display: 'flex', gap: 6 }}>
               <button className="secondary-button" disabled={page <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>上一页</button>
               <button className="secondary-button" disabled={page >= totalPages} onClick={() => setPage(p => Math.min(totalPages, p + 1))}>下一页</button>

@@ -1,7 +1,7 @@
 import {check} from '../../../../runtime/http.mjs'
 import {getDifyDatasetDetailWithFallback, disableDifyDocument, revokeDifyDatasetAccess} from '../adapters/dify-datasets.mjs'
 import {getRagflowDatasetDetail, disableRagflowDocument} from '../adapters/ragflow-datasets.mjs'
-import {fetchApprovedKnowledgeInputs} from '../adapters/knowledge-store.mjs'
+import {fetchApprovedKnowledgeInputs, isUnexpiredBinding} from '../adapters/knowledge-store.mjs'
 
 export async function execute({command, state, clients, openLedger}) {
   const approved = await fetchApprovedKnowledgeInputs(clients, command)
@@ -47,16 +47,19 @@ export async function execute({command, state, clients, openLedger}) {
       executedNodes.push({...target, status: 'succeeded'})
     } else if (target.action === '撤销未到期授权') {
       const binding = bindings.get(target.objectId)
-      if (binding && binding.status === 'active') {
-        await revokeDifyDatasetAccess({
-          datasetId: binding.productRef?.externalDatasetId ?? binding.productRef?.replicaDatasetId ?? binding.sourceResourceId,
-          workspaceId: binding.targetWorkspaceId,
-          grantRef: binding.productRef,
-          bindingId: binding.bindingId,
-          targetAppId: binding.targetAppId,
-        })
-        bindings.put(binding.bindingId, {...binding, status: 'revoked', revokedAt: new Date().toISOString()})
+      if (!isUnexpiredBinding(binding)) {
+        executedNodes.push({...target, status: 'skipped'})
+        continue
       }
+      check(binding.catalogResourceId === command.resourceId, 409, 'BINDING_RESOURCE_MISMATCH', '授权不属于本次处置的知识库')
+      await revokeDifyDatasetAccess({
+        datasetId: binding.productRef?.externalDatasetId ?? binding.productRef?.replicaDatasetId ?? binding.sourceResourceId,
+        workspaceId: binding.targetWorkspaceId,
+        grantRef: binding.productRef,
+        bindingId: binding.bindingId,
+        targetAppId: binding.targetAppId,
+      })
+      bindings.put(binding.bindingId, {...binding, status: 'revoked', revokedAt: new Date().toISOString()})
       executedNodes.push({...target, status: 'succeeded'})
     } else if (target.action === '停用文档') {
       if (target.system === 'RAGFlow') {
@@ -98,7 +101,7 @@ export async function execute({command, state, clients, openLedger}) {
     details: {
       目录知识库ID: command.resourceId,
       新状态: nextStatus,
-      已执行节点数: executedNodes.length,
+      已执行节点数: executedNodes.filter(node => node.status === 'succeeded').length,
       执行节点对账: executedNodes,
     },
   }

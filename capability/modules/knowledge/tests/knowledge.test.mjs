@@ -120,6 +120,9 @@ test('KB-01~KB-05：双引擎同步发布、真实协议分支与未适配分支
     (req, res, path) => {
       const m = /^\/internal\/v1\/approved-inputs\/([\w-]+)$/.exec(path)
       if (m && approvedInputs.has(m[1])) return json(res, approvedInputs.get(m[1]))
+      if (path === '/internal/v1/dify/copy-dataset') {
+        return json(res, {error: {code: 'UPSTREAM_UNSUPPORTED', message: '测试环境未接入跨区复制'}}, 501)
+      }
       return json(res, {error: {code: 'NOT_FOUND'}}, 404)
     },
     {token: 'tok'},

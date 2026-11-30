@@ -81,6 +81,53 @@ test('下载次数只采用已采集数字，缺失保持未采集且不参与�
   assert.deepEqual(filtered.items.map(item => item.id), ['kb-plain'])
 })
 
+test('暂停、下架与局部处置按执行顺序投影，普通用户和运营看到对应状态', () => {
+  const report = (identity, applications, catalogItems) => knowledgeWarehouseReport({
+    query: new URLSearchParams(), now, identity, applications, catalogItems,
+  })
+  const disposition = actions => ({
+    ticketNo: 'KB-05-dispose', ticketType: 'KB-05', status: '已完成', effectOrder: 2,
+    submission: {resourceId: 'kb-shared', fields: {target: '整库'}}, approvedFields: {'处置动作': actions},
+  })
+  for (const [actions, expected] of [
+    [['暂停分享'], '暂停分享'], [['目录下架', '暂停分享'], '已下架'],
+    [['停用文档'], ''], [['撤销未到期授权'], ''],
+  ]) {
+    const apps = [disposition(actions), published]
+    const staff = report(operator, apps)
+    assert.equal(staff.items[0].unavailableStatus, expected)
+    assert.equal(staff.items[0].directlyUsable, !expected)
+    assert.equal(staff.metrics.usableCount, expected ? 0 : 1)
+    assert.equal(staff.ranking.length, expected ? 0 : 1)
+    assert.equal(report(user, apps).items.length, expected ? 0 : 1)
+  }
+  const pause = disposition(['暂停分享'])
+  assert.equal(report(user, [published, {...pause, status: '执行失败'}]).items[0].directlyUsable, true)
+  assert.equal(report(user, [pause, {...published, effectOrder: 3}]).items[0].directlyUsable, true)
+  const catalog = [{resourceId: 'kb-shared', name: '目录知识库', status: '暂停分享'}]
+  assert.equal(report(operator, [published], catalog).items[0].unavailableStatus, '暂停分享')
+  assert.equal(report(user, [], catalog).items.length, 0)
+})
+
+test('仅撤销获批目标的绑定，保留另一用户的绑定和已发布目录', () => {
+  const restricted = {...published, submission: {resourceId: 'kb-shared', fields: {shareMode: '指定人员'}}}
+  const grant = account => ({
+    ticketNo: 'KB-03-' + account, ticketType: 'KB-03', account, effectOrder: 1, status: '已完成',
+    execution: {status: 'succeeded', result: {resultId: 'binding-' + account}}, submission: {resourceId: 'kb-shared'},
+  })
+  const revoke = {
+    ticketNo: 'KB-05-revoke', ticketType: 'KB-05', effectOrder: 2, status: '已完成',
+    submission: {resourceId: 'kb-shared', fields: {target: '整库'}},
+    approvedFields: {'处置动作': ['撤销未到期授权'], 'API执行对象清单': [{action: '撤销未到期授权', objectId: 'binding-' + outsider.account}]},
+  }
+  const applications = [restricted, grant(outsider.account), grant(operator.account), revoke]
+  for (const [identity, usable] of [[outsider, false], [operator, true]]) {
+    const report = knowledgeWarehouseReport({query: new URLSearchParams(), now, identity, applications})
+    assert.equal(report.items[0].directlyUsable, usable)
+    assert.equal(report.items[0].unavailable, false)
+  }
+})
+
 test('知识库仓库接口按会话鉴权，未登录拒绝', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'knowledge-warehouse-'))
   let cap, mgmt

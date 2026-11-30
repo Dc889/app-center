@@ -13,6 +13,7 @@ type WarehouseItem = {
   methods: UsageMethod[]
   directlyUsable: boolean
   unavailable: boolean
+  unavailableStatus?: string
   downloadCount: number | null
   org: string
   ticketNo: string
@@ -22,6 +23,11 @@ type WarehouseReport = {
   metrics: {total: number; usableCount: number; unavailableCount: number; downloadCount: number | null}
   ranking: {id: string; name: string; source: string; count: number | null}[]
   items: WarehouseItem[]
+}
+
+function availabilityLabel(item: WarehouseItem) {
+  if (item.unavailable) return item.unavailableStatus || '暂不可用'
+  return item.directlyUsable ? '可使用' : '待申请'
 }
 
 function countText(count: number | null) {
@@ -125,7 +131,6 @@ export function KnowledgeWarehouse({role, onWorkOrder}: {role: Role; onWorkOrder
           <div className="dify-tile-grid" data-testid="knowledge-grid">
             {items.map(item => {
               const badgeClass = item.unavailable ? 'blocked' : item.directlyUsable ? 'usable' : 'pending'
-              const badgeText = item.unavailable ? '暂不可用' : item.directlyUsable ? '可使用' : '待申请'
               return (
                 <article
                   key={item.id}
@@ -139,14 +144,14 @@ export function KnowledgeWarehouse({role, onWorkOrder}: {role: Role; onWorkOrder
                   <div className="dify-tile-head">
                     <span className={`dify-tile-icon tone-knowledge ${badgeClass}`}>
                       <Database size={18} />
-                      <em>{badgeText}</em>
+                      <em>{availabilityLabel(item)}</em>
                     </span>
                     <div className="dify-tile-title">
                       <strong>{item.name}</strong>
                       <small>{item.source || item.shareMode || item.id}</small>
                     </div>
                   </div>
-                  <p className="dify-tile-desc">{item.summary || '已发布知识库'}</p>
+                  {item.summary && <p className="dify-tile-desc">{item.summary}</p>}
                   <div className="dify-tile-foot">
                     <div className="dify-tile-tags">{item.methods.map(method => <span key={method} className="dify-tile-tag">{method}</span>)}</div>
                     <b>{countText(item.downloadCount)}</b>
@@ -160,7 +165,7 @@ export function KnowledgeWarehouse({role, onWorkOrder}: {role: Role; onWorkOrder
         {selected && (
           <aside className="panel" data-testid="knowledge-detail">
             <h3>{selected.name}</h3>
-            <p className="version-meta">{selected.unavailable ? '暂不可用' : selected.directlyUsable ? '可使用' : '待申请'}{selected.source ? ` · ${selected.source}` : ''}{selected.shareMode ? ` · ${selected.shareMode}` : ''}</p>
+            <p className="version-meta">{availabilityLabel(selected)}{selected.source ? ` · ${selected.source}` : ''}{!selected.unavailable && selected.shareMode ? ` · ${selected.shareMode}` : ''}</p>
             {selected.summary && <p>{selected.summary}</p>}
             <p>使用方式 · {selected.methods.join('、') || '未采集'}</p>
             <p>下载次数 · {countText(selected.downloadCount)}</p>

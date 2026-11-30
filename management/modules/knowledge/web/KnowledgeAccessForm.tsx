@@ -28,7 +28,7 @@ export function KnowledgeAccessForm() {
   useEffect(() => () => { controller.current?.abort() }, [])
 
   const draft = useApplicationDraft('KB-03', fields, (value) => {
-    setFields(value)
+    setFields({...value, permission: value.permission === '编排使用' ? '编排绑定' : value.permission})
     setDatasetCandidate(null)
     setSelection(null)
     setTargetVerified(false)
@@ -163,7 +163,7 @@ export function KnowledgeAccessForm() {
           }}
         >
           <option>检索使用</option>
-          <option>编排使用</option>
+          <option value="编排绑定">编排使用</option>
         </select>
       </label>
       <label>

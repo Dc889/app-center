@@ -266,3 +266,64 @@ test('知识库监控 HTTP 鉴权与组织隔离', async t => {
   const filterData = await filterRes.json()
   assert.ok(filterData.tasks)
 })
+
+test('按来源及工作空间关联目录和历史工单，按知识库搜索分页并保留工单可见范围', async () => {
+  const name = '刑侦一支队典型案例与战法知识库'
+  const org = '平台运营组'
+  const fields = { 知识库名称: name, 来源系统: 'Dify', 源知识库ID: 'native-1', '源workspace/tenant ID': 'workspace-a' }
+  const app = {
+    ticketType: 'KB-05', ticketNo: 'KB-05-historical', status: '已完成', org, account: 'zhou.min', createdAt: at(15),
+    submission: { resourceId: 'platform-1' }, snapshot: { fields },
+    approvedFields: { 处置动作: ['暂停分享'] },
+    execution: { status: 'succeeded', result: { details: { 新状态: '暂停分享' } } },
+  }
+  const catalog = [{ resourceId: 'platform-1', status: '暂停分享', data: {
+    sourceSystem: 'Dify', sourceResourceId: 'native-1', sourceScopeId: 'workspace-a',
+  } }]
+  const cap = async path => ({ ok: true, json: async () => ({
+    items: path.startsWith('/catalog?') ? catalog : [],
+  }) })
+  const inputs = {
+    cap, now, identity: { account: 'zhou.min', org, roles: ['operator'] },
+    applications: [app,
+      { ...app, ticketNo: 'KB-05-snapshot', submission: {}, snapshot: { resourceId: 'platform-1' }, status: '待审批', execution: null },
+      { ...app, ticketNo: 'KB-05-legacy', resourceId: 'platform-1', submission: {}, snapshot: {} },
+      { ...app, ticketNo: 'KB-05-hidden', org: '其他组织' },
+    ],
+    difyInventory: { datasets: [
+      { resourceId: 'native-1', name, workspaceId: 'workspace-a', ownerAccount: 'tenant01' },
+      { resourceId: 'native-1', name, workspaceId: 'workspace-b', ownerName: '李四' },
+    ] },
+    directory: { byAccount: account => ({
+      'tenant01': { name: '张伟', org: '刑侦一支队' }, 'zhou.min': { name: '周敏', org },
+    })[account] },
+  }
+  const search = async params => (await knowledgeMonitorReport({ ...inputs, query: new URLSearchParams(params) })).tasks
+  const byTicket = await search({ q: 'KB-05-historical' })
+  assert.equal(byTicket.total, 1)
+  const row = byTicket.items[0]
+  assert.deepEqual([row.taskId, row.ownerName, row.org, row.sharingStatus], ['native-1', '张伟', '刑侦一支队', '暂停分享'])
+  assert.deepEqual([row.status, row.stage, row.progress], ['未采集', '未采集', '未采集'])
+  assert.equal(row.relatedTickets.length, 3)
+  assert.deepEqual(row.relatedTickets.find(ticket => ticket.ticketNo === app.ticketNo), {
+    ticketNo: app.ticketNo, applicant: '周敏', account: 'zhou.min', status: '已完成', actions: ['暂停分享'], executionStatus: 'succeeded',
+  })
+  assert.equal((await search({ q: '周敏' })).total, 1)
+  assert.equal((await search({ q: 'KB-05-hidden' })).total, 0)
+  const page2 = await search({ q: name, page: '2', pageSize: '1' })
+  assert.equal(page2.total, 2)
+  assert.equal(page2.items[0].ownerName, '李四')
+  assert.equal(page2.items[0].relatedTickets.length, 0)
+  assert.notEqual(row.rowKey, page2.items[0].rowKey)
+
+  // 目录优先；目录不可用时仍能通过快照关联，待审批申请或执行失败不改变分享状态。
+  catalog[0].status = '已发布'
+  assert.equal((await search({ q: '周敏' })).items[0].sharingStatus, '已分享')
+  catalog.length = 0
+  inputs.applications.push({ ...app, ticketNo: 'KB-05-failed', effectOrder: 42,
+    execution: { status: 'failed', result: { details: { 新状态: '已下架' } } } })
+  const fallback = await search({ q: 'KB-05-snapshot' })
+  assert.equal(fallback.total, 1)
+  assert.equal(fallback.items[0].ownerName, '张伟')
+  assert.equal(fallback.items[0].sharingStatus, '暂停分享')
+})

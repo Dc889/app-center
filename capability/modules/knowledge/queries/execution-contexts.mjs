@@ -1,7 +1,7 @@
 import {check, json, id} from '../../../../runtime/http.mjs'
 import {fetchDifyDocumentSegments, getDifyDatasetDetail, getDifyDatasetDetailWithFallback} from '../adapters/dify-datasets.mjs'
 import {fetchRagflowDocumentChunks, getRagflowDatasetDetail, getRagflowExternalEndpoint} from '../adapters/ragflow-datasets.mjs'
-import {diffDocuments, resolveBindingVariant, sha256Hex} from '../adapters/knowledge-store.mjs'
+import {diffDocuments, isUnexpiredBinding, resolveBindingVariant, sha256Hex} from '../adapters/knowledge-store.mjs'
 
 async function fetchLiveDataset(dataset, clients) {
   if (dataset.sourceSystem === 'RAGFlow') {
@@ -136,7 +136,8 @@ async function autoSyncDatasetIfMissing(openLedger, resourceId, workspaceId, ide
 
 function activeBindingsFor(openLedger, resourceId) {
   const bindings = openLedger('bindings')
-  return bindings.all().filter(b => b.catalogResourceId === resourceId && b.status === 'active')
+  const now = Date.now()
+  return bindings.all().filter(b => b.catalogResourceId === resourceId && isUnexpiredBinding(b, now))
 }
 
 export async function kb02Context(ctx) {

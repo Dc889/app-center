@@ -2,7 +2,10 @@ import {check} from '../../../../runtime/http.mjs'
 
 const usageMethods = ['检索使用', '编排绑定']
 const sharedStatuses = new Set(['shared', 'published', 'approved', '已分享', '已发布'])
-const unavailableStatuses = new Set(['withdrawn', 'unavailable', 'disabled', '已下架', '暂不可用'])
+const unavailableStatuses = new Map([
+  ['暂停分享', '暂停分享'], ['已暂停', '暂停分享'], ['已下架', '已下架'], ['withdrawn', '已下架'],
+  ['unavailable', '暂不可用'], ['disabled', '暂不可用'], ['暂不可用', '暂不可用'],
+])
 
 function text(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : ''
@@ -17,7 +20,7 @@ function list(value) {
 }
 
 function stamp(row) {
-  const value = Date.parse(row?.updatedAt ?? row?.approvedAt ?? row?.createdAt ?? '')
+  const value = Date.parse(row?.execution?.updatedAt ?? row?.updatedAt ?? row?.approvedAt ?? row?.createdAt ?? '')
   return Number.isFinite(value) ? value : 0
 }
 
@@ -40,9 +43,9 @@ function blankEntry(id) {
     targetAccounts: [],
     boundaryOrgs: [],
     methods: [...usageMethods],
-    grantedAccounts: [],
+    bindings: new Map(),
     downloadCount: null,
-    unavailable: false,
+    unavailableStatus: '',
     ticketNo: '',
   }
 }
@@ -54,7 +57,8 @@ function applyCatalog(entry, item) {
   entry.shareMode = text(item.data?.shareMode) || entry.shareMode
   const count = numberOrNull(item.data?.downloadCount ?? item.data?.successfulDownloadCount ?? item.downloadCount)
   if (count !== null) entry.downloadCount = count
-  if (unavailableStatuses.has(item.status)) entry.unavailable = true
+  if (item.status === '已发布') entry.unavailableStatus = ''
+  if (unavailableStatuses.has(item.status)) entry.unavailableStatus = unavailableStatuses.get(item.status)
 }
 
 export function knowledgeWarehouseReport({
@@ -68,8 +72,21 @@ export function knowledgeWarehouseReport({
   const staff = identity.roles?.includes('admin') || identity.roles?.includes('operator')
   const entries = new Map()
 
-  for (const app of [...applications].sort((a, b) => stamp(a) - stamp(b))) {
-    if (app.status !== '已完成') continue
+  for (const item of catalogItems ?? []) {
+    const id = text(item?.resourceId)
+    if (!id || !(sharedStatuses.has(item.status) || unavailableStatuses.has(item.status))) continue
+    const entry = blankEntry(id)
+    entry.shareMode = sharedStatuses.has(item.status) ? '共享目录' : ''
+    entry.ownerAccount = text(item.data?.ownerAccount)
+    entry.boundaryOrgs = list(item.data?.boundaryOrgs)
+    entry.targetOrgs = list(item.data?.targetOrgs)
+    entry.targetAccounts = list(item.data?.targetAccounts)
+    entries.set(id, entry)
+  }
+
+  const ordered = [...applications].sort((a, b) => (a.effectOrder ?? 0) - (b.effectOrder ?? 0) || stamp(a) - stamp(b))
+  for (const app of ordered) {
+    if (app.execution ? app.execution.status !== 'succeeded' : app.status !== '已完成') continue
     const id = text(app.submission?.resourceId) || text(app.snapshot?.resourceId)
     if (!id || !['KB-02', 'KB-03', 'KB-05'].includes(app.ticketType)) continue
     const fields = app.submission?.fields ?? {}
@@ -90,50 +107,54 @@ export function knowledgeWarehouseReport({
       entry.targetAccounts = list(fields.targetAccounts)
       entry.boundaryOrgs = list(fields.boundaryOrgs)
       entry.methods = methodsFrom(fields)
-      entry.unavailable = false
+      entry.unavailableStatus = ''
       entry.ticketNo = app.ticketNo
     }
     if (app.ticketType === 'KB-03' && text(app.account)) {
-      entry.grantedAccounts = [...new Set([...entry.grantedAccounts, app.account])]
+      const bindingId = app.execution?.result?.resultId || app.ticketNo
+      if (!fields.expiresAt || Date.parse(fields.expiresAt) > now) entry.bindings.set(bindingId, app.account)
       const granted = text(fields.permission)
       if (usageMethods.includes(granted) && !entry.methods.includes(granted)) entry.methods.push(granted)
     }
     if (app.ticketType === 'KB-05') {
       const actions = list(app.approvedFields?.['处置动作'] ?? fields.dispositionActions)
-      const whole = actions.includes('目录下架') || fields.target === '整个知识库' || fields.target === '知识库'
-      if (whole) {
-        entry.unavailable = true
+      const receipt = app.execution?.result?.details
+      const resultStatus = unavailableStatuses.get(receipt?.['新状态'] ?? receipt?.['状态'])
+      const legacyWithdrawal = !actions.length && ['整个知识库', '知识库'].includes(fields.target)
+      if (resultStatus || actions.includes('目录下架') || legacyWithdrawal) {
+        entry.unavailableStatus = resultStatus || '已下架'
         entry.ticketNo = app.ticketNo
+      } else if (actions.includes('暂停分享') || app.command?.action === 'pause_share') {
+        entry.unavailableStatus = '暂停分享'
+        entry.ticketNo = app.ticketNo
+      }
+      if (actions.includes('撤销未到期授权')) {
+        const targets = receipt?.['执行节点对账'] ?? app.approvedFields?.['API执行对象清单'] ?? []
+        for (const target of targets) {
+          if (target.action === '撤销未到期授权' && target.status !== 'skipped') entry.bindings.delete(target.objectId)
+        }
       }
     }
   }
 
   for (const item of catalogItems ?? []) {
-    const id = text(item?.resourceId)
-    if (!id) continue
-    const status = text(item.status)
-    let entry = entries.get(id)
-    if (!entry && (sharedStatuses.has(status) || unavailableStatuses.has(status))) {
-      entry = blankEntry(id)
-      entry.shareMode = sharedStatuses.has(status) ? '共享目录' : ''
-      entries.set(id, entry)
-    }
+    const entry = entries.get(text(item?.resourceId))
     if (entry) applyCatalog(entry, item)
   }
 
   const canUse = entry => {
-    if (entry.unavailable) return false
+    if (entry.unavailableStatus) return false
     if (entry.ownerAccount === identity.account) return true
     if (entry.shareMode === '共享目录') return true
     if (entry.shareMode === '指定组织' && entry.targetOrgs.includes(identity.org)) return true
     if (entry.shareMode === '指定人员' && entry.targetAccounts.includes(identity.account)) return true
-    return entry.grantedAccounts.includes(identity.account)
+    return [...entry.bindings.values()].includes(identity.account)
   }
 
   let visible = [...entries.values()]
   if (!staff) {
     visible = visible.filter(entry => {
-      if (entry.unavailable) return false
+      if (entry.unavailableStatus) return false
       if (entry.boundaryOrgs.length && !entry.boundaryOrgs.includes(identity.org) && entry.ownerAccount !== identity.account) return false
       return true
     })
@@ -146,7 +167,7 @@ export function knowledgeWarehouseReport({
     if (q && ![entry.name, entry.id, entry.summary, entry.source, entry.shareMode].join(' ').toLowerCase().includes(q)) return false
     const direct = canUse(entry)
     if (usable === '可直接使用' && !direct) return false
-    if (usable === '暂不可用' && !entry.unavailable) return false
+    if (usable === '暂不可用' && !entry.unavailableStatus) return false
     if (method !== '全部方式' && !entry.methods.includes(method)) return false
     return true
   }).map(entry => ({
@@ -157,14 +178,15 @@ export function knowledgeWarehouseReport({
     shareMode: entry.shareMode,
     methods: entry.methods,
     directlyUsable: canUse(entry),
-    unavailable: entry.unavailable,
+    unavailable: !!entry.unavailableStatus,
+    unavailableStatus: entry.unavailableStatus,
     downloadCount: entry.downloadCount,
     org: entry.org,
     ticketNo: staff ? entry.ticketNo : '',
   }))
 
   const ranking = visible
-    .filter(entry => !entry.unavailable)
+    .filter(entry => !entry.unavailableStatus)
     .map(entry => ({id: entry.id, name: entry.name, source: entry.source, count: entry.downloadCount}))
     .sort((a, b) => {
       if (a.count === null && b.count === null) return a.name.localeCompare(b.name, 'zh-CN')
@@ -182,7 +204,7 @@ export function knowledgeWarehouseReport({
     metrics: {
       total: visible.length,
       usableCount: visible.filter(canUse).length,
-      unavailableCount: visible.filter(entry => entry.unavailable).length,
+      unavailableCount: visible.filter(entry => entry.unavailableStatus).length,
       downloadCount: knownCounts.length ? knownCounts.reduce((sum, count) => sum + count, 0) : null,
     },
     ranking,

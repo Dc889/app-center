@@ -3,6 +3,14 @@ import {knowledgeWarehouseReport} from './knowledge-warehouse.mjs'
 
 async function readCatalog(cap, headers) {
   if (!cap) return null
+  // Sharing and disposition are recorded in the platform catalog.
+  try {
+    const response = await cap('/catalog?kind=knowledge', 'GET', undefined, headers)
+    if (response?.ok) {
+      const body = await response.json()
+      if (Array.isArray(body?.items)) return body.items
+    }
+  } catch { /* Older providers may only expose product inventory. */ }
   const items = []
   let seen = false
   for (const kind of ['ragflow_dataset', 'dify_dataset']) {
@@ -15,15 +23,7 @@ async function readCatalog(cap, headers) {
       for (const item of body.items) items.push({...item, source: item.source ?? (kind === 'ragflow_dataset' ? 'RAGFlow' : 'Dify')})
     } catch { /* 未采集时保留工单仓库 */ }
   }
-  if (seen) return items
-  try {
-    const response = await cap('/catalog?kind=knowledge', 'GET', undefined, headers)
-    if (!response?.ok) return null
-    const body = await response.json()
-    return Array.isArray(body?.items) ? body.items : null
-  } catch {
-    return null
-  }
+  return seen ? items : null
 }
 
 export async function routeKnowledgeWarehouse(services) {

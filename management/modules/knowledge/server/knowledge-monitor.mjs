@@ -37,91 +37,44 @@ export async function knowledgeMonitorReport({
   const page = Math.max(1, parseInt(query.get('page') || '1', 10) || 1)
   const pageSize = Math.min(100, Math.max(1, parseInt(query.get('pageSize') || '10', 10) || 10))
 
-  // 1. 读取能力侧知识库目录盘点（聚合 RAGFlow + Dify 真实知识库，兼容 /catalog?kind=knowledge）
-  let catalogItems = null
-  let catalogSource = 'not_collected'
-  const liveDatasets = []
-  if (cap) {
+  async function readItems(path) {
     try {
-      const [rfRes, difyRes] = await Promise.all([
-        cap('/resources?kind=ragflow_dataset&limit=100', 'GET', undefined, headers).catch(() => null),
-        cap('/resources?kind=dify_dataset&limit=100', 'GET', undefined, headers).catch(() => null),
-      ])
-      if (rfRes?.ok) {
-        const rfBody = await rfRes.json().catch(() => null)
-        if (Array.isArray(rfBody?.items)) {
-          for (const item of rfBody.items) {
-            liveDatasets.push({
-              resourceId: item.resourceId,
-              name: item.name || item.resourceId,
-              source: 'RAGFlow',
-              status: item.status || 'private',
-              documentCount: item.data?.documentCount ?? item.documentCount ?? null,
-              updatedAt: item.data?.updatedAt ?? item.updatedAt ?? new Date(now).toISOString(),
-            })
-          }
-          catalogSource = 'collected'
-        }
-      }
-      if (difyRes?.ok) {
-        const difyBody = await difyRes.json().catch(() => null)
-        if (Array.isArray(difyBody?.items)) {
-          for (const item of difyBody.items) {
-            liveDatasets.push({
-              resourceId: item.resourceId,
-              name: item.name || item.resourceId,
-              source: 'Dify',
-              status: item.status || 'private',
-              documentCount: item.data?.documentCount ?? item.documentCount ?? null,
-              updatedAt: item.data?.updatedAt ?? item.updatedAt ?? new Date(now).toISOString(),
-            })
-          }
-          catalogSource = 'collected'
-        }
-      }
+      const response = await cap(path, 'GET', undefined, headers)
+      const body = response?.ok ? await response.json() : null
+      return Array.isArray(body?.items) ? body.items : null
     } catch {
-      // Fall through to legacy catalog endpoint
-    }
-
-    // Merge full multi-tenant Dify datasets synced from subsystem read-only DB
-    if (difyInventory && Array.isArray(difyInventory.datasets) && difyInventory.datasets.length > 0) {
-      const seenDs = new Set(liveDatasets.map(d => d.resourceId))
-      for (const ds of difyInventory.datasets) {
-        if (!ds?.resourceId || seenDs.has(ds.resourceId)) continue
-        seenDs.add(ds.resourceId)
-        const dirProfile = directory?.byAccount?.(ds.ownerAccount)
-        liveDatasets.push({
-          resourceId: ds.resourceId,
-          name: ds.name || ds.resourceId,
-          source: 'Dify',
-          status: ds.permission === 'all_team_members' ? 'shared' : 'private',
-          documentCount: ds.documentCount ?? 0,
-          ownerAccount: dirProfile?.account || ds.ownerAccount || '',
-          ownerName: dirProfile?.name || ds.ownerName || '',
-          org: dirProfile?.org || ds.org || '待归属',
-          updatedAt: ds.createdAt || difyInventory.syncedAt || new Date(now).toISOString(),
-        })
-      }
-      catalogSource = 'collected'
-    }
-
-    if (liveDatasets.length > 0) {
-      catalogItems = liveDatasets
-    } else {
-      try {
-        const res = await cap('/catalog?kind=knowledge', 'GET', undefined, headers)
-        if (res.ok) {
-          const body = await res.json()
-          if (Array.isArray(body?.items)) {
-            catalogItems = body.items
-            catalogSource = 'collected'
-          }
-        }
-      } catch {
-        catalogSource = 'not_collected'
-      }
+      return null
     }
   }
+
+  const [ragflow, dify, catalog] = cap ? await Promise.all([
+    readItems('/resources?kind=ragflow_dataset&limit=100'),
+    readItems('/resources?kind=dify_dataset&limit=100'),
+    readItems('/catalog?kind=knowledge'),
+  ]) : [null, null, null]
+  const inventory = new Map()
+  function addDataset(item, source) {
+    if (!item.resourceId) return
+    const id = item.resourceId
+    const scope = item.workspaceId || item.tenantId || item.data?.sourceScopeId || ''
+    const key = JSON.stringify([source, scope, id])
+    const previous = inventory.get(key)
+    inventory.set(key, {
+      id, resourceId: id, source, scope, name: item.name || previous?.name || id,
+      status: item.status || previous?.status || (item.permission === 'all_team_members' ? 'shared' : 'private'),
+      ownerAccount: item.ownerAccount || previous?.ownerAccount,
+      ownerName: item.ownerName || previous?.ownerName,
+      org: item.org || previous?.org,
+      documentCount: item.documentCount ?? item.data?.documentCount ?? previous?.documentCount ?? null,
+      updatedAt: item.updatedAt || item.data?.updatedAt || item.createdAt || previous?.updatedAt,
+    })
+  }
+  for (const item of ragflow ?? []) addDataset(item, 'RAGFlow')
+  for (const item of dify ?? []) addDataset(item, 'Dify')
+  for (const item of difyInventory?.datasets ?? []) addDataset(item, 'Dify')
+  const liveDatasets = [...inventory.values()]
+  const catalogItems = liveDatasets.length ? liveDatasets : catalog
+  const catalogSource = catalogItems || ragflow || dify ? 'collected' : 'not_collected'
 
   // 2. 过滤组织下的知识库相关工单
   const kbApps = applications.filter(a =>
@@ -230,99 +183,20 @@ export async function knowledgeMonitorReport({
     })
   }
 
-  // 6. 构建任务追踪列表（Tasks）
-  const allTasks = []
-  const seenDatasetIds = new Set()
+  // 台账按知识库分页，工单保留在其关联明细中。
+  const allTasks = knowledgeMonitorTasks({
+    datasets: liveDatasets, catalog: catalog ?? [], applications: kbApps, directory, sourceFilter, q,
+  })
+  const visibleTickets = new Set(allTasks.flatMap(row => row.relatedTickets.map(ticket => ticket.ticketNo)))
   for (const app of kbApps) {
-    if (app.resourceId) seenDatasetIds.add(app.resourceId)
-    const time = app.history?.[0]?.at || app.createdAt || new Date(now).toISOString()
-    const timeMs = Date.parse(time) || now
-    const src = app.snapshot?.fields?.['来源系统'] || app.submission?.fields?.sourceSystem || 'RAGFlow'
-    const name = app.snapshot?.fields?.['知识库名称'] || app.submission?.fields?.name || app.resourceId || '知识库'
-
-    // 过滤来源系统
-    if (sourceFilter !== '全部' && src !== sourceFilter) continue
-
-    let stage = '索引 / 向量化'
-    let progress = '100%'
-    let statusText = '正常'
-    if (['待受理', '待审批'].includes(app.status)) {
-      stage = '切片'
-      progress = '46%'
-      statusText = '进行中'
-    } else if (app.status === '待运维办理' || app.status === '待所有者提交') {
-      stage = '解析'
-      progress = '78%'
-      statusText = '进行中'
-    } else if (app.status === '执行失败' || app.ticketType === 'KB-05') {
-      stage = '解析'
-      progress = '—'
-      statusText = '进度停滞'
-    }
-
-    const duration = app.snapshot?.fields?.['耗时'] || ''
-    const dsMatch = liveDatasets.find(d => d.resourceId === app.resourceId || d.name === name)
-    const ownerProfile = directory?.byAccount?.(app.account)
-    const taskItem = {
-      taskId: app.ticketNo,
-      source: src,
-      datasetName: name,
-      ownerName: ownerProfile?.name || dsMatch?.ownerName || app.account || '—',
-      org: ownerProfile?.org || app.org || dsMatch?.org || '待归属',
-      stage,
-      progress,
-      duration,
-      status: statusText,
-      ticketNo: app.ticketNo,
-      updatedAt: time,
-    }
-
-    // 关键字过滤
-    if (q) {
-      const match = [taskItem.taskId, taskItem.datasetName, taskItem.ownerName, taskItem.org, taskItem.ticketNo, taskItem.source, taskItem.status].some(
-        str => str && str.toLowerCase().includes(q)
-      )
-      if (!match) continue
-    }
-
-    allTasks.push(taskItem)
-
-    // 填入趋势时间桶
-    if (timeMs >= win.fromMs && timeMs < win.toMs) {
-      const bIdx = Math.floor((timeMs - win.fromMs) / win.bucketMs)
-      if (bIdx >= 0 && bIdx < trendBuckets.length) {
-        trendBuckets[bIdx].total += 1
-        if (statusText === '正常') trendBuckets[bIdx].success += 1
-        else if (statusText === '进行中') trendBuckets[bIdx].alert += 1
-        else trendBuckets[bIdx].failed += 1
-      }
-    }
-  }
-
-  // 补充已采集的 RAGFlow / Dify 真实知识库条目（无在途工单时直接展示真实同步态）
-  for (const ds of liveDatasets) {
-    if (seenDatasetIds.has(ds.resourceId)) continue
-    if (sourceFilter !== '全部' && ds.source !== sourceFilter) continue
-    const taskItem = {
-      taskId: ds.resourceId,
-      source: ds.source,
-      datasetName: ds.name,
-      ownerName: ds.ownerName || ds.ownerAccount || '—',
-      org: ds.org || '待归属',
-      stage: '索引就绪',
-      progress: '100%',
-      duration: '—',
-      status: '正常',
-      ticketNo: '—',
-      updatedAt: ds.updatedAt,
-    }
-    if (q) {
-      const match = [taskItem.taskId, taskItem.datasetName, taskItem.ownerName, taskItem.org, taskItem.source, taskItem.status].some(
-        str => str && str.toLowerCase().includes(q),
-      )
-      if (!match) continue
-    }
-    allTasks.push(taskItem)
+    if (app.ticketType === 'KB-05' || !visibleTickets.has(app.ticketNo)) continue
+    const timeMs = Date.parse(app.history?.[0]?.at || app.createdAt || '')
+    if (!(timeMs >= win.fromMs && timeMs < win.toMs)) continue
+    const bucket = trendBuckets[Math.floor((timeMs - win.fromMs) / win.bucketMs)]
+    bucket.total += 1
+    if (['待受理', '待审批', '待运维办理', '待所有者提交'].includes(app.status)) bucket.alert += 1
+    else if (app.status === '执行失败') bucket.failed += 1
+    else bucket.success += 1
   }
 
   // 7. 逐文档审查台账（Document Audits）
@@ -441,6 +315,140 @@ export async function knowledgeMonitorReport({
     },
     securityAudits,
   }
+}
+
+// 平台目录 ID 与产品库原生 ID 可以不同，原生 ID 的命名空间是来源系统和工作空间。
+const nativeKey = ({source, scope, id}) => JSON.stringify([source, scope, id])
+const compatible = (a, b) => (!a.source || !b.source || a.source === b.source) && (!a.scope || !b.scope || a.scope === b.scope)
+
+function addRef(index, id, ref) {
+  if (!id || !ref.id) return
+  if (!index.has(id)) index.set(id, new Map())
+  index.get(id).set(nativeKey(ref), ref)
+}
+
+function uniqueRef(index, id, hint) {
+  const candidates = [...(index.get(id)?.values() ?? [])].filter(ref => compatible(ref, hint))
+  if (candidates.length === 1) return candidates[0]
+  const scoped = candidates.filter(ref => ref.source && ref.scope)
+  if (scoped.length === 1 && candidates.every(candidate => compatible(candidate, scoped[0]))) return scoped[0]
+}
+
+const sharingStates = new Map([
+  ['已发布', '已分享'], ['已分享', '已分享'], ['published', '已分享'], ['shared', '已分享'],
+  ['已纳管', '未分享'], ['暂停分享', '暂停分享'], ['已暂停', '暂停分享'],
+  ['已下架', '已下架'], ['withdrawn', '已下架'],
+])
+
+function applicationRef(app) {
+  const fields = app.snapshot?.fields ?? {}
+  const platformId = app.submission?.resourceId || app.snapshot?.resourceId || app.resourceId || ''
+  return {
+    platformId,
+    id: fields['源知识库ID'] || platformId,
+    source: fields['来源系统'] || app.submission?.fields?.sourceSystem || '',
+    scope: fields['源workspace/tenant ID'] || fields['workspace/tenant ID'] || '',
+  }
+}
+
+function receiptSharingStatus(app) {
+  if (app.execution?.status !== 'succeeded') return
+  const details = app.execution.result?.details
+  return sharingStates.get(details?.['新状态'] || details?.['新目录状态'] || details?.['状态'])
+}
+
+const buildStates = new Map([['building', '构建中'], ['构建中', '构建中'], ['failed', '失败'], ['abnormal', '异常'], ['异常', '异常']])
+
+function knowledgeMonitorTasks({datasets, catalog, applications, directory, sourceFilter, q}) {
+  const aliases = new Map()
+  const snapshotAliases = new Map()
+  const natives = new Map()
+  const rows = new Map()
+  const catalogRefs = catalog.filter(item => item.resourceId).map(item => {
+    const data = item.data ?? {}
+    const ref = {source: data.sourceSystem || item.source || '', scope: data.sourceScopeId || '', id: data.sourceResourceId || item.resourceId}
+    addRef(aliases, item.resourceId, ref)
+    return {item, ref}
+  })
+  const tickets = applications.map(app => ({app, ref: applicationRef(app)}))
+  for (const {app, ref} of tickets) {
+    if (app.snapshot?.fields?.['源知识库ID']) addRef(snapshotAliases, ref.platformId, ref)
+  }
+  // 缺少来源或工作空间的旧记录，只有在能唯一定位时才归入已有库。
+  function indexNative(ref) {
+    if (ref.source || ref.scope) addRef(natives, ref.id, ref)
+  }
+  for (const ds of datasets) indexNative(ds)
+  for (const {ref} of catalogRefs) indexNative(ref)
+  for (const {ref} of tickets) indexNative(ref)
+
+  function rowFor(ref, ticketNo) {
+    const match = uniqueRef(natives, ref.id, ref)
+    const resolved = {id: ref.id, source: ref.source || match?.source || '', scope: ref.scope || match?.scope || ''}
+    const key = ref.id ? nativeKey(resolved) : JSON.stringify(['ticket', ticketNo])
+    if (!rows.has(key)) {
+      rows.set(key, {key, taskId: resolved.id || ticketNo, source: resolved.source || '未采集', relatedTickets: []})
+    }
+    return rows.get(key)
+  }
+
+  for (const ds of datasets) {
+    const row = rowFor(ds)
+    row.datasetName = ds.name || row.datasetName
+    row.ownerAccount = ds.ownerAccount || row.ownerAccount
+    row.ownerName = ds.ownerName || row.ownerName
+    row.org = ds.org || row.org
+    row.updatedAt = ds.updatedAt || row.updatedAt
+    row.status = buildStates.get(ds.status) || row.status
+  }
+  for (const {item, ref} of catalogRefs) {
+    const row = rowFor(ref)
+    row.datasetName ||= item.name
+    row.ownerAccount ||= item.data?.ownerAccount
+    row.catalogSharing = sharingStates.get(item.status)
+    row.status ||= buildStates.get(item.status)
+  }
+
+  // 同一知识库可能先暂停、再发布，回执按生效顺序处理。
+  const stamp = app => Date.parse(app.execution?.updatedAt || app.updatedAt || app.createdAt || '') || 0
+  tickets.sort((a, b) => (a.app.effectOrder ?? 0) - (b.app.effectOrder ?? 0) || stamp(a.app) - stamp(b.app))
+  for (const {app, ref} of tickets) {
+    const native = uniqueRef(aliases, ref.platformId, ref) ?? uniqueRef(snapshotAliases, ref.platformId, ref)
+    const row = rowFor(native ? {id: native.id, source: native.source || ref.source, scope: native.scope || ref.scope} : ref, app.ticketNo)
+    const fields = app.snapshot?.fields ?? {}
+    row.datasetName ||= fields['知识库名称'] || app.submission?.fields?.name
+    row.ownerAccount ||= fields['源所有者账户名'] || fields['所有者账户名']
+    row.updatedAt = [row.updatedAt, app.execution?.updatedAt || app.updatedAt || app.createdAt].filter(Boolean).sort().at(-1)
+    const receipt = receiptSharingStatus(app)
+    if (receipt) row.receiptSharing = receipt
+    const actions = app.approvedFields?.['处置动作'] ?? app.submission?.fields?.dispositionActions
+    row.relatedTickets.push({
+      ticketNo: app.ticketNo,
+      applicant: directory?.byAccount?.(app.account)?.name || app.account || '未采集',
+      account: app.account,
+      status: app.status,
+      actions: Array.isArray(actions) ? actions : [],
+      executionStatus: app.execution?.status || '',
+    })
+  }
+
+  const items = []
+  for (const row of rows.values()) {
+    if (sourceFilter !== '全部' && row.source !== sourceFilter) continue
+    const owner = row.ownerAccount && directory?.byAccount?.(row.ownerAccount)
+    const relatedTickets = row.relatedTickets.reverse()
+    const item = {
+      rowKey: row.key, taskId: row.taskId, source: row.source, datasetName: row.datasetName || row.taskId,
+      ownerName: owner?.name || row.ownerName || row.ownerAccount || '未采集', org: owner?.org || row.org || '待归属',
+      sharingStatus: row.catalogSharing || row.receiptSharing || '未采集',
+      stage: '未采集', progress: '未采集', duration: '未采集', status: row.status || '未采集',
+      relatedTickets, ticketNo: relatedTickets[0]?.ticketNo || '—', updatedAt: row.updatedAt || null,
+    }
+    const searchable = [item.taskId, item.datasetName, item.source, item.ownerName, row.ownerAccount, item.org, item.sharingStatus, item.status,
+      ...relatedTickets.flatMap(ticket => [ticket.ticketNo, ticket.applicant, ticket.account, ticket.status, ...ticket.actions])]
+    if (!q || searchable.some(value => typeof value === 'string' && value.toLowerCase().includes(q))) items.push(item)
+  }
+  return items
 }
 
 function subsystemInventory(datasets) {

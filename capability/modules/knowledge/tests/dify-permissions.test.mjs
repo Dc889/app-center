@@ -1,14 +1,26 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {listen, json, body} from '../../../../runtime/http.mjs'
+import {mkdtemp, rm} from 'node:fs/promises'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {listen, json, body, ledger} from '../../../../runtime/http.mjs'
+import {kb05Context} from '../queries/execution-contexts.mjs'
+import {execute as disposeDataset} from '../handlers/dispose_dataset.mjs'
 import {grantDifySameWorkspaceAccess, revokeDifyDatasetAccess, copyDifyDatasetCrossWorkspace, createDifyExternalBinding} from '../adapters/dify-datasets.mjs'
 
 async function setup(t) {
   let dataset = {id: 'ds-real', name: 'Keep name', description: 'Keep description', provider: 'vendor', permission: 'partial_members',
     partial_member_list: ['member-existing'], retrieval_model_dict: {search_method: 'hybrid_search', top_k: 7, reranking_enable: true}}
   const writes = []
+  const documents = [{id: 'doc-A', enabled: true}, {id: 'doc-B', enabled: true}]
   let ignoreWrites = false
   const server = await listen(async (req, res, path) => {
+    if (path === '/console/api/datasets/ds-real/documents') return json(res, {data: documents})
+    if (req.method === 'PATCH' && path === '/console/api/datasets/ds-real/documents/status/disable/batch') {
+      const id = new URL(req.url, 'http://localhost').searchParams.get('document_id')
+      documents.find(doc => doc.id === id).enabled = false
+      return json(res, {result: 'success'})
+    }
     if (path === '/console/api/workspaces/current/members') return json(res, {accounts: [
       {id: 'member-new', email: 'new@test.invalid', status: 'active'},
       {id: 'member-existing', email: 'existing@test.invalid', status: 'active'},
@@ -34,9 +46,68 @@ async function setup(t) {
       else process.env[key] = value
     }
   })
-  return {writes, get dataset() {return dataset}, set dataset(value) {dataset = value}, ignore() {ignoreWrites = true}}
+  return {writes, documents, get dataset() {return dataset}, set dataset(value) {dataset = value}, ignore() {ignoreWrites = true}}
 }
 const command = {datasetId: 'ds-real', workspaceId: 'real-ws', granteeAccount: 'new.user', permission: '检索使用'}
+
+test('人工 KB-05 的四个处置动作分别生效，按执行时的授权有效期撤权', async t => {
+  const product = await setup(t)
+  const dir = await mkdtemp(join(tmpdir(), 'kb05-disposition-'))
+  const stores = {datasets: ledger(dir, 'datasets'), bindings: ledger(dir, 'bindings')}
+  const openLedger = name => stores[name]
+  const resourceId = 'test-catalog'
+  stores.datasets.put(resourceId, {resourceId, name: '测试知识库', sourceResourceId: 'ds-real', sourceSystem: 'Dify',
+    sourceScopeId: 'real-ws', status: '已发布', revision: 1})
+  const productRef = await grantDifySameWorkspaceAccess(command)
+  const future = new Date(Date.now() + 86400000).toISOString()
+  const past = new Date(Date.now() - 86400000).toISOString()
+  for (const [bindingId, expiresAt] of [['valid', future], ['expired', past], ['expires-after-approval', future]]) {
+    stores.bindings.put(bindingId, {bindingId, catalogResourceId: resourceId, sourceResourceId: 'ds-real',
+      targetWorkspaceId: 'real-ws', productRef, status: 'active', expiresAt})
+  }
+  const api = await listen((req, res) => kb05Context({res, openLedger, identity: {account: 'operator'},
+    query: new URLSearchParams({action: 'dispose_dataset', resourceId})}))
+  t.after(async () => {
+    await api.close()
+    for (const store of Object.values(stores)) store.close()
+    await rm(dir, {recursive: true, force: true})
+  })
+  async function run(action, select = () => true, beforeExecution) {
+    const response = await fetch(api.url)
+    assert.equal(response.status, 200)
+    const context = await response.json()
+    const targets = context.fields['处置目标清单'].filter(node => node.action === action && select(node))
+    assert.ok(targets.length)
+    beforeExecution?.(targets)
+    const cmd = {ticketType: 'KB-05', action: 'dispose_dataset', resourceId, executionId: 'exec', payload: {decisionRef: 'approved'}}
+    const clients = {management: async () => Response.json({...cmd, decisionRef: 'approved',
+      fields: {'处置动作': [action], 'API执行对象清单': targets}, preconditions: context.preconditions})}
+    const state = {}
+    await disposeDataset({command: cmd, state, clients, openLedger})
+    assert.equal(state.status, 'succeeded')
+    return state.result.details
+  }
+  await run('停用文档', target => target.documentId === 'doc-A')
+  assert.deepEqual(product.documents.map(doc => doc.enabled), [false, true])
+  assert.equal(stores.datasets.get(resourceId).status, '已发布')
+  const result = await run('撤销未到期授权', undefined, targets => {
+    assert.deepEqual(targets.map(node => node.objectId).sort(), ['expires-after-approval', 'valid'])
+    const expiring = stores.bindings.get('expires-after-approval')
+    stores.bindings.put(expiring.bindingId, {...expiring, expiresAt: past})
+  })
+  assert.equal(result['已执行节点数'], 1)
+  assert.equal(result['执行节点对账'].find(node => node.objectId === 'expires-after-approval').status, 'skipped')
+  assert.equal(stores.bindings.get('valid').status, 'revoked')
+  assert.equal(stores.bindings.get('expired').status, 'active')
+  assert.equal(stores.bindings.get('expires-after-approval').status, 'active')
+  assert.deepEqual(product.dataset.partial_member_list, ['member-existing'])
+  assert.equal(stores.datasets.get(resourceId).status, '已发布')
+  await run('暂停分享')
+  assert.equal(stores.datasets.get(resourceId).status, '暂停分享')
+  await run('目录下架')
+  assert.equal(stores.datasets.get(resourceId).status, '已下架')
+  assert.deepEqual(product.documents.map(doc => doc.enabled), [false, true])
+})
 
 test('原生指定成员授权保留原成员和检索配置；撤销只移除本次新增对象', async t => {
   const app = await setup(t)

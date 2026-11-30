@@ -31,8 +31,9 @@
 6. **文档审查追踪**：
    - 关联 KB-02 / KB-04 逐文档审查明细（文档 ID、文档名称、64位指纹摘要、自动审查结论、运维确认结论、关联工单）。
 7. **构建任务追踪台账**：
-   - 包含任务 ID（`taskId`）、来源系统（`source`）、知识库名称（`datasetName`）、当前阶段（`stage`）、进度（`progress`）、持续时长（`duration`）、状态（`status`）及关联工单号（`ticketNo`）。
-   - 支持多字段搜索与分页。
+   - 每个知识库一条主记录，`rowKey` 唯一标识该行，`taskId` 为展示的知识库 ID。按平台目录和来源系统、源工作空间或租户、原生知识库 ID 关联。历史工单依次读取 `submission.resourceId`、`snapshot.resourceId` 和顶层 `resourceId`。
+   - `ownerName`、`org` 来自知识库归属。`sharingStatus` 优先取平台目录，其次取成功执行回执。构建阶段、进度、持续时长及构建状态无采集值时显示「未采集」。
+   - `relatedTickets` 列出当前账号可见的关联工单，含工单号、申请人、工单状态、处置动作和执行状态。`ticketNo` 兼容返回最近一张关联工单号。按库名、所有者、组织、申请人或工单号检索，匹配后按知识库分页。
 8. **告警与处置工单追踪**：
    - 关联由规则证据激发的 KB-05 / EVT-01 处置记录（告警编号、知识库、处置原因、处置动作、工单状态、触发时间）。
 
@@ -97,14 +98,21 @@
     "pageSize": 10,
     "items": [
       {
-        "taskId": "JOB-88421",
+        "rowKey": "[\"RAGFlow\",\"tenant-01\",\"kb-88421\"]",
+        "taskId": "kb-88421",
         "source": "RAGFlow",
         "datasetName": "经侦案例知识库",
-        "stage": "索引 / 向量化",
-        "progress": "78%",
-        "duration": "12分 38秒",
-        "status": "进行中",
-        "ticketNo": "KB-01-1001",
+        "ownerName": "张伟",
+        "org": "刑侦一支队",
+        "sharingStatus": "暂停分享",
+        "stage": "未采集",
+        "progress": "未采集",
+        "duration": "未采集",
+        "status": "未采集",
+        "relatedTickets": [
+          { "ticketNo": "KB-05-1001", "account": "zhou.min", "applicant": "周敏", "status": "已完成", "actions": ["暂停分享"], "executionStatus": "succeeded" }
+        ],
+        "ticketNo": "KB-05-1001",
         "updatedAt": "2026-11-19T09:25:00.000Z"
       }
     ]

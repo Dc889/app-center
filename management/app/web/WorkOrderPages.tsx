@@ -436,7 +436,7 @@ export function WorkOrderDrawer({ title, role: _role, onClose }: { title: string
     history?: { at: string; actor: string; action: string; note?: string }[]
   } | null>(null)
 
-  const ticketMatch = /(?:AG|KB|MCP|SKL|KEY|TOL|PLG|ACC|EVT)-\d{4,8}-[\w-]+|EVT-01-[\w-]+|(?:AG|KB|MCP|SKL|KEY|TOL|PLG|ACC)-\d{8}-\d+|ACC-[\w-]+/.exec(title)
+  const ticketMatch = /(?:AG|KB|MCP|SKL|KEY|TOL|PLG|ACC|EVT)-\d{4,8}-[\w-]+|KB-\d{2}-[\w-]+|EVT-01-[\w-]+|(?:AG|KB|MCP|SKL|KEY|TOL|PLG|ACC)-\d{8}-\d+|ACC-[\w-]+/.exec(title)
   const ticketNo = ticketMatch ? ticketMatch[0] : ''
 
   useEffect(() => {

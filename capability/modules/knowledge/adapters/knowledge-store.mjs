@@ -5,6 +5,10 @@ export function sha256Hex(value) {
   return createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex')
 }
 
+export function isUnexpiredBinding(binding, now = Date.now()) {
+  return binding?.status === 'active' && (binding.expiresAt == null || Date.parse(binding.expiresAt) > now)
+}
+
 export function normalizeDocument(raw) {
   const documentId = String(raw.documentId ?? raw.id ?? '')
   const name = String(raw.name ?? raw.title ?? documentId)
