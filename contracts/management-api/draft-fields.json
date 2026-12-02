@@ -15,7 +15,7 @@
   "SKL-02": {"strings":"intakeId resourceId newVersion changeDescription compatibility upgradePolicy"},
   "SKL-03": {"strings":"resourceId version purpose"},
   "SKL-04": {"strings":"resourceId workspaceId reason explanation replacementAppId","dates":"effectiveAt"},
-  "PLG-01": {"strings":"intakeId description instructions permissions accessMode visibleOrgs installationMethod","records":{"network":"domain port purpose"}},
+  "PLG-01": {"strings":"intakeId name description instructions permissions accessMode visibleOrgs installationMethod","records":{"network":"domain port purpose"}},
   "PLG-02": {"strings":"intakeId resourceId newVersion changeDescription compatibility upgradePolicy"},
   "PLG-03": {"strings":"resourceId workspaceId installationId operation purpose"},
   "KEY-01": {"strings":"resourceId workspaceId purpose callerName callerOrg environment allowedCidrs peakQps publicationTicketNo","dates":"expiresAt"},

@@ -1,7 +1,7 @@
 import {ApplicationDrafts} from '../../../platform/workflow/public.web'
 import {readyToSubmit,submissionGaps} from '../../../shared-ui/form-check'
 import {useApplicationDraft} from '../../../platform/workflow/public.web'
-import {useState} from 'react'
+import {useCallback,useState} from 'react'
 import {UploadIntake,type Intake} from '../../../platform/packages/public.web'
 import {ChipMultiInput,PERMISSION_PRESETS,PresetInput,useOrgOptions} from '../../../shared-ui/PresetFields'
 
@@ -23,6 +23,11 @@ export function PluginPublication() {
   const [busy,setBusy]=useState(false)
   const [message,setMessage]=useState('')
   const [intakeId,setIntakeId]=useState(''),[restoredReference,setRestoredReference]=useState(''),[restoreKey,setRestoreKey]=useState(0),[uploadBusy,setUploadBusy]=useState(false)
+  const handleUploadReady=useCallback((item:Intake|null)=>{
+    setUpload(item)
+    const packageName=item?.packageMetadata?.name
+    if(packageName)setForm(current=>current.name ? current : {...current,name:packageName})
+  },[])
   const draft=useApplicationDraft('PLG-01',{...form,network,intakeId},({intakeId,network,...value})=>{setForm(value);setNetwork(network);setIntakeId(intakeId);setRestoredReference(intakeId);setUpload(null);setRestoreKey(v=>v+1);setMessage('')})
   const {ticketNo}=draft
   const gaps=()=>submissionGaps([['待审文件',upload?.intakeId ?? ''],['功能说明',form.description]])
@@ -44,8 +49,8 @@ export function PluginPublication() {
   }
 
   return <fieldset className="form-section" disabled={busy || uploadBusy || draft.controller.busy}><legend>插件上架申请</legend>
-    <UploadIntake kind="plugin" key={restoreKey} initialReference={restoredReference} onReference={setIntakeId} onBusyChange={setUploadBusy} onReady={(item)=>{setUpload(item);if(item?.packageMetadata?.name && !form.name)setForm(prev=>({...prev,name:String(item.packageMetadata?.name || '')}))}}/>
-    <label>插件名称<input value={form.name || upload?.packageMetadata?.name || ''} placeholder="上传插件包后自动读取，也可手动调整展示名称" onChange={e=>setForm({...form,name:e.target.value})}/></label>
+    <UploadIntake kind="plugin" key={restoreKey} initialReference={restoredReference} onReference={setIntakeId} onBusyChange={setUploadBusy} onReady={handleUploadReady}/>
+    <label>插件名称<input value={form.name} placeholder="上传插件包后自动读取，也可手动调整展示名称" onChange={e=>setForm({...form,name:e.target.value})}/></label>
     {upload?.packageMetadata && (
       <div className="app-audit-card is-pass" style={{marginBlock:10}}>
         <div className="app-audit-head">
