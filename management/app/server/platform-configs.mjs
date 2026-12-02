@@ -1,4 +1,4 @@
-import {body, check, id, json, ledger, same} from '../../../runtime/http.mjs'
+import {body, check, digest, id, json, ledger, same} from '../../../runtime/http.mjs'
 
 const KEYWORD_CATEGORIES = ['涉密标识', '个人隐私', '凭据明文', '业务合规']
 const MCP_CATEGORIES = ['违规内容诱导', '越权数据试探', '隐私泄露检测', '提示词投毒检测']
@@ -122,7 +122,7 @@ function orgBatchNames(names) {
   return Array.isArray(names) ? names.map(v => String(v || '').trim()).filter(Boolean) : []
 }
 
-export function platformConfigs(dir, actorSnapshot) {
+export function platformConfigs(dir, actorSnapshot, listSubjects) {
   const orgStore = ledger(dir, 'org-hierarchy', actorSnapshot)
   const kwStore = ledger(dir, 'keyword-rules', actorSnapshot)
   const mcpSuiteStore = ledger(dir, 'mcp-test-suites', actorSnapshot)
@@ -147,9 +147,51 @@ export function platformConfigs(dir, actorSnapshot) {
   }
 
   function listOrgs(level) {
-    const all = orgStore.all().filter(r => r.orgId)
+    const all = orgStore.all().filter(r => r.orgId && !r.deletedAt)
     const filtered = level ? all.filter(r => r.level === Number(level)) : all
     return sortOrgs(filtered)
+  }
+
+  function orgDeletionScope(orgId) {
+    const rows = listOrgs()
+    const root = rows.find(org => org.orgId === orgId)
+    check(root, 404, 'NOT_FOUND', '目标组织机构不存在')
+    const children = new Map()
+    for (const org of rows) {
+      if (!children.has(org.parentId)) children.set(org.parentId, [])
+      children.get(org.parentId).push(org)
+    }
+    const nodes = [root]
+    const visited = new Set([orgId])
+    for (const node of nodes) {
+      for (const child of children.get(node.orgId) || []) {
+        if (visited.has(child.orgId)) continue
+        visited.add(child.orgId)
+        nodes.push(child)
+      }
+    }
+    const revisions = nodes.map(org => [org.orgId, org.revision]).sort(([a], [b]) => a.localeCompare(b))
+    return {nodes, token: digest(JSON.stringify(revisions))}
+  }
+
+  function checkOrgDeletion(orgId, confirmedToken, message) {
+    const scope = orgDeletionScope(orgId)
+    // 旧页面和旧工单只确认过单个机构，不能据此扩大删除范围。
+    check(confirmedToken === scope.token || (confirmedToken === undefined && scope.nodes.length === 1),
+      409, 'ORG_DELETE_SCOPE_CHANGED', message)
+    const memberOrgs = new Set(listSubjects().map(person => person.org).filter(Boolean))
+    for (const org of scope.nodes) {
+      const keys = [org.orgId, org.name, org.code, org.placeholderKey, org.externalCode, ...(org.aliases || [])]
+      check(!keys.some(key => memberOrgs.has(key)), 409, 'ORG_HAS_MEMBERS',
+        `「${org.name || '待命名机构'} · ${org.code}」仍有归属人员，请先调整人员归属。`)
+    }
+    return scope
+  }
+
+  function checkOrgParent(parentId, level) {
+    if (level === 1) return
+    const parent = parentId && orgStore.get(parentId)
+    check(parent?.orgId && !parent.deletedAt && parent.level === level - 1, 409, 'INVALID_ORG_PARENT', '请选择有效的上一级机构。')
   }
 
   function listKeywords() {
@@ -199,11 +241,24 @@ export function platformConfigs(dir, actorSnapshot) {
     if (target.id !== undefined) check(typeof target.id === 'string' && target.id, 400, 'INVALID_FIELDS', `请选择要变更的${label}`)
     // 新增时尚无对象 ID，锁住本台账的元数据行，直到查重和建单完成。
     return store.transaction(() => {
+      if (ticketType === 'CFG-01') orgStore.get('__meta__', {forUpdate: true})
       const row = store.get(target.id ?? '__meta__', {forUpdate: true})
-      if (target.id !== undefined) check(row?.[idField] === target.id, 404, 'NOT_FOUND', `目标${label}不存在`)
-      const pending = ticketStore.all().find(t => t.ticketType === ticketType && t.status === '待受理'
+      if (target.id !== undefined) check(row?.[idField] === target.id && !row.deletedAt, 404, 'NOT_FOUND', `目标${label}不存在`)
+      const tickets = ticketStore.all()
+      const pending = tickets.find(t => t.ticketType === ticketType && t.status === '待受理'
         && same(configTicketTarget(ticketType, t.payload), target))
       check(!pending, 409, pendingCode, `该${label}已有待审批的变更工单 ${pending?.ticketNo}，请先处理该工单，再提交新的申请。`)
+      if (ticketType === 'CFG-01') {
+        if (payload.operation === '删除机构') {
+          const scope = checkOrgDeletion(row.orgId, payload.scopeToken, '机构信息已变化，请重新打开删除弹窗并确认范围。')
+          ticket = {...ticket, payload: {...payload, scopeToken: scope.token, organizationCount: scope.nodes.length}}
+        }
+        const day = ticket.createdAt.slice(0, 10).replaceAll('-', '')
+        const prefix = `CFG-01-${day}-`
+        const sequence = tickets.reduce((max, t) => t.ticketNo.startsWith(prefix)
+          ? Math.max(max, Number(t.ticketNo.slice(prefix.length)) || 0) : max, 0) + 1
+        ticket = {...ticket, ticketNo: prefix + String(sequence).padStart(4, '0')}
+      }
       return ticketStore.put(ticket.ticketNo, ticket)
     })
   }
@@ -217,7 +272,8 @@ export function platformConfigs(dir, actorSnapshot) {
         const names = orgBatchNames(p.names)
         const count = names.length > 0 ? names.length : Number(p.batchCount)
         check(level >= 1 && level <= 6 && count >= 1 && count <= 50, 400, 'INVALID_FIELDS')
-        const existing = listOrgs(level)
+        checkOrgParent(p.parentId, level)
+        const existing = orgStore.all().filter(r => r.level === level)
         const maxIdx = existing.reduce((m, r) => Math.max(m, Number(String(r.code).split('.')[1] || 0)), 0)
         const created = []
         for (let i = 1; i <= count; i++) {
@@ -248,7 +304,8 @@ export function platformConfigs(dir, actorSnapshot) {
       if (p.operation === '新增机构') {
         const level = Number(p.level)
         check(level >= 1 && level <= 6, 400, 'INVALID_FIELDS')
-        const existing = listOrgs(level)
+        checkOrgParent(p.parentId, level)
+        const existing = orgStore.all().filter(r => r.level === level)
         const maxIdx = existing.reduce((m, r) => Math.max(m, Number(String(r.code).split('.')[1] || 0)), 0)
         const code = p.code ? String(p.code).trim() : `${level}.${maxIdx + 1}`
         check(!existing.some(r => r.code === code), 409, 'DUPLICATE_ORG_CODE', `序号 ${code} 已存在`)
@@ -274,12 +331,21 @@ export function platformConfigs(dir, actorSnapshot) {
         return {orgId, code}
       }
       const prev = orgStore.get(p.orgId)
-      check(prev, 404, 'NOT_FOUND', '目标组织机构不存在')
+      check(prev?.orgId && !prev.deletedAt, 404, 'NOT_FOUND', '目标组织机构不存在')
+      if (p.operation === '删除机构') {
+        const {nodes} = checkOrgDeletion(prev.orgId, p.scopeToken, '机构信息已变化，请驳回此工单后重新确认删除范围。')
+        for (const org of nodes) {
+          orgStore.put(org.orgId, {...org, deletedAt: now, deletionTicketNo: ticket.ticketNo, enabled: false,
+            revision: (org.revision || 1) + 1, updatedAt: now})
+        }
+        return {orgId: prev.orgId, code: prev.code, name: prev.name, deletedAt: now, deletedCount: nodes.length}
+      }
       if (p.operation === '停用机构') {
         orgStore.put(prev.orgId, {...prev, enabled: false, revision: (prev.revision || 1) + 1, updatedAt: now})
         return {orgId: prev.orgId, enabled: false}
       }
       const nextName = p.name !== undefined ? String(p.name).trim() : prev.name
+      if (p.parentId !== undefined) checkOrgParent(p.parentId, prev.level)
       const mergedAliases = [...new Set([...(prev.aliases || []), prev.placeholderKey, ...(prev.name ? [prev.name] : []), ...(nextName ? [nextName] : []), ...(Array.isArray(p.aliases) ? p.aliases : [])])]
       orgStore.put(prev.orgId, {
         ...prev,
@@ -398,6 +464,23 @@ export function platformConfigs(dir, actorSnapshot) {
     return {}
   }
 
+  function reviewConfigTicket(prev, input, identity) {
+    check(prev.status === '待受理', 409, 'INVALID_TRANSITION', '该工单已处理，请刷新审批记录。')
+    const approved = input.action === '批准'
+    const now = new Date().toISOString()
+    const note = String(input.note || '').trim()
+    return ticketStore.put(prev.ticketNo, {
+      ...prev,
+      ...(approved ? {appliedResult: applyConfigTicket(prev)} : {}),
+      status: approved ? '已完成' : '已驳回',
+      reviewedBy: identity.account,
+      reviewNote: note,
+      revision: prev.revision + 1,
+      updatedAt: now,
+      history: [...prev.history, {at: now, actor: identity.account, action: approved ? '批准并生效配置变更' : '驳回配置变更', note}],
+    })
+  }
+
   async function handle(req, res, path, identity) {
     const isAdmin = identity?.roles?.includes('admin')
     const isOps = identity?.roles?.includes('operator')
@@ -407,6 +490,13 @@ export function platformConfigs(dir, actorSnapshot) {
       check(identity?.active, 403, 'ACCESS_DENIED')
       const level = new URL(req.url, 'http://localhost').searchParams.get('level')
       return json(res, {items: listOrgs(level)})
+    }
+    const preview = /^\/api\/organizations\/([^/]+)\/deletion-preview$/.exec(path)
+    if (preview && req.method === 'GET') {
+      check(isAdmin, 403, 'ACCESS_DENIED', '仅系统管理员可查看组织机构删除范围')
+      const {nodes, token} = orgDeletionScope(decodeURIComponent(preview[1]))
+      const [{name, code}] = nodes
+      return json(res, {name, code, descendantCount: nodes.length - 1, scopeToken: token})
     }
 
     // 2. Keyword rules read & dry-run
@@ -492,35 +582,16 @@ export function platformConfigs(dir, actorSnapshot) {
       check(prev, 404, 'NOT_FOUND', '配置变更工单不存在')
       if (prev.ticketType === 'CFG-01') check(isAdmin, 403, 'ACCESS_DENIED', '仅系统管理员可审批组织机构变更')
       else check(isAdmin || isOps, 403, 'ACCESS_DENIED')
-      check(prev.status === '待受理', 409, 'INVALID_TRANSITION')
       check(['批准', '驳回'].includes(input.action), 400, 'INVALID_ACTION')
-
-      const now = new Date().toISOString()
-      if (input.action === '驳回') {
-        const rejected = ticketStore.put(prev.ticketNo, {
-          ...prev,
-          status: '已驳回',
-          reviewedBy: identity.account,
-          reviewNote: String(input.note || '').trim(),
-          revision: prev.revision + 1,
-          updatedAt: now,
-          history: [...prev.history, {at: now, actor: identity.account, action: '驳回配置变更', note: String(input.note || '').trim()}],
+      if (prev.ticketType === 'CFG-01') {
+        // 组织树变更串行生效，避免审批期间同时新增下级或删除上级。
+        const reviewed = orgStore.transaction(() => {
+          orgStore.get('__meta__', {forUpdate: true})
+          return reviewConfigTicket(ticketStore.get(prev.ticketNo), input, identity)
         })
-        return json(res, rejected)
+        return json(res, reviewed)
       }
-
-      const applied = applyConfigTicket(prev)
-      const approved = ticketStore.put(prev.ticketNo, {
-        ...prev,
-        status: '已完成',
-        reviewedBy: identity.account,
-        reviewNote: String(input.note || '').trim(),
-        appliedResult: applied,
-        revision: prev.revision + 1,
-        updatedAt: now,
-        history: [...prev.history, {at: now, actor: identity.account, action: '批准并生效配置变更', note: String(input.note || '').trim()}],
-      })
-      return json(res, approved)
+      return json(res, reviewConfigTicket(prev, input, identity))
     }
 
     check(false, 404, 'NOT_FOUND')

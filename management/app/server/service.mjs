@@ -54,7 +54,7 @@ export function managementApi(options) {
   const events = ledger(options.dir,'reported-events',actorSnapshot)
   const types = typeRegistry(options.dir,cap,actorSnapshot,{organizations:()=>directory.catalog.orgs,currentOrg:()=>auditContext.getStore()?.org ?? null})
   const subsystems = subsystemRegistry(options.dir,actorSnapshot,{directory})
-  const configs = platformConfigs(options.dir,actorSnapshot)
+  const configs = platformConfigs(options.dir,actorSnapshot,directory.subjects)
   const drafts=draftApi(options.dir,directory.owns,{activeVersion:types.activeVersion,actorSnapshot,
     findSubmission(draft){
       const no=draft.submission.ticketNo

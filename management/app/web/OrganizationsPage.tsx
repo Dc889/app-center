@@ -1,5 +1,5 @@
 import {useEffect, useState, type FormEvent} from 'react'
-import {Building2, Check, Layers, Pencil, Plus, RefreshCw, Search, Tag, X} from 'lucide-react'
+import {Building2, Check, Layers, Pencil, Plus, RefreshCw, Search, Tag, Trash2, X} from 'lucide-react'
 import {PageHeader} from '../../shared-ui/UiContext'
 import {useConfigTicketSubmission} from './useConfigTicketSubmission'
 
@@ -26,6 +26,8 @@ type ConfigTicket = {
   createdAt: string
 }
 
+type OrgDeletionPreview = Pick<OrgItem, 'name' | 'code'> & {descendantCount: number; scopeToken: string}
+
 const LEVEL_NAMES: Record<number, string> = {
   1: '一级机构',
   2: '二级机构',
@@ -33,6 +35,14 @@ const LEVEL_NAMES: Record<number, string> = {
   4: '四级机构',
   5: '五级机构',
   6: '六级机构',
+}
+
+function showDeleteDialog(dialog: HTMLDialogElement | null) {
+  dialog?.showModal()
+}
+
+function displayTicketNo(ticketNo: string) {
+  return ticketNo.replace(/^(CFG-01)-([0-9a-f]{6})[0-9a-f]{2}-[0-9a-f-]{27}$/i, (_, prefix, short) => `${prefix}-${short.toUpperCase()}`)
 }
 
 export function OrganizationsPage() {
@@ -55,6 +65,8 @@ export function OrganizationsPage() {
 
   // Single edit panel
   const [editing, setEditing] = useState<OrgItem | null>(null)
+  const [deleting, setDeleting] = useState<OrgItem | null>(null)
+  const [deletePreview, setDeletePreview] = useState<OrgDeletionPreview | null>(null)
   const [editName, setEditName] = useState('')
   const [editParentId, setEditParentId] = useState('')
   const [editExtCode, setEditExtCode] = useState('')
@@ -64,6 +76,23 @@ export function OrganizationsPage() {
   const {submitTicket, pendingDialog} = useConfigTicketSubmission('CFG-01', setNotice, setBusy)
 
   useEffect(() => {
+    if (!deleting) return
+    const controller = new AbortController()
+    async function loadPreview(orgId: string) {
+      try {
+        const response = await fetch(`/api/organizations/${encodeURIComponent(orgId)}/deletion-preview`, {signal: controller.signal})
+        const data = await response.json()
+        if (!response.ok) throw Error(data.error?.message || '无法加载删除范围')
+        if (!controller.signal.aborted) setDeletePreview(data)
+      } catch (error) {
+        if (!controller.signal.aborted) setNotice(error instanceof Error ? error.message : '无法加载删除范围')
+      }
+    }
+    void loadPreview(deleting.orgId)
+    return () => controller.abort()
+  }, [deleting])
+
+  useEffect(() => {
     let active = true
     Promise.all([
       fetch('/api/organizations').then(r => r.json()),
@@ -71,7 +100,12 @@ export function OrganizationsPage() {
     ])
       .then(([orgData, tData]) => {
         if (!active) return
-        setItems(Array.isArray(orgData.items) ? orgData.items : [])
+        if (Array.isArray(orgData.items)) {
+          const rows: OrgItem[] = orgData.items
+          setItems(rows)
+          setEditing(current => rows.some(row => row.orgId === current?.orgId) ? current : null)
+          setBatchParentId(current => rows.some(row => row.orgId === current) ? current : '')
+        }
         setTickets(Array.isArray(tData.items) ? tData.items : [])
       })
       .finally(() => { if (active) setLoading(false) })
@@ -126,6 +160,20 @@ export function OrganizationsPage() {
   const missingParent = !!editing && editing.level > 1 && !editParents.some(parent => parent.orgId === editParentId)
   const missingReason = !editReason.trim()
   const missingFields = [missingParent && '上级机构', missingReason && '变更原因'].filter(Boolean)
+  const deleteLabel = deletePreview ? `「${deletePreview.name || '待命名机构'} · ${deletePreview.code}」` : ''
+  const deleteRange = deletePreview?.descendantCount
+    ? `${deleteLabel}及其全部 ${deletePreview.descendantCount} 个下级机构` : deleteLabel
+
+  async function submitDelete() {
+    if (!deleting || !deletePreview || busy) return
+    const ticketNo = await submitTicket(`删除机构${deleteRange}`, {
+      operation: '删除机构', orgId: deleting.orgId, scopeToken: deletePreview.scopeToken,
+    })
+    if (!ticketNo) return
+    setDeleting(null)
+    setNotice(`删除申请 ${displayTicketNo(ticketNo)} 已提交，批准后生效。`)
+    setReload(v => v + 1)
+  }
 
   async function submitEdit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -157,7 +205,7 @@ export function OrganizationsPage() {
       })
       const data = await res.json()
       if (!res.ok) throw Error(data.error?.message ?? '审批失败')
-      setNotice(`${ticketNo} 已${action}`)
+      setNotice(`${displayTicketNo(ticketNo)} 已${action}`)
       setReload(v => v + 1)
     } catch (e) {
       setNotice(e instanceof Error ? e.message : '审批失败')
@@ -200,7 +248,24 @@ export function OrganizationsPage() {
         </div>
       </div>
 
-      {notice && <div className="app-banner info" role="status" data-testid="org-notice">{notice}</div>}
+      {!deleting && notice && <div className="app-banner info" role="status" data-testid="org-notice">{notice}</div>}
+      {deleting && (
+        <dialog ref={showDeleteDialog} className="org-pending-dialog" aria-labelledby="org-delete-title"
+          aria-describedby="org-delete-message" onCancel={e => { if (busy) e.preventDefault() }} onClose={() => setDeleting(null)}>
+          <div className="org-card">
+            <header className="org-card-head"><h3 id="org-delete-title">删除组织机构</h3></header>
+            <p id="org-delete-message">{deletePreview
+              ? `工单批准后，将从组织目录中删除${deleteRange}。确认提交删除申请？`
+              : notice ? '请关闭弹窗后重试。' : '正在核对删除范围…'}</p>
+            {notice && <div className="app-banner danger" role="alert">{notice}</div>}
+            <form method="dialog" className="org-row-actions org-delete-actions">
+              <button type="submit" className="secondary-button" disabled={busy} autoFocus>取消</button>
+              <button type="button" className="danger-outline-button" disabled={busy || !deletePreview}
+                onClick={() => void submitDelete()}>提交删除申请</button>
+            </form>
+          </div>
+        </dialog>
+      )}
       {pendingDialog}
 
       {/* 卡片 1：新增组织机构 */}
@@ -322,26 +387,35 @@ export function OrganizationsPage() {
                     <td className="org-muted-cell">{item.externalCode || '—'}</td>
                     <td><span className={`app-status-pill tone-${item.enabled ? 'success' : 'muted'}`}>{item.enabled ? '启用' : '停用'}</span></td>
                     <td style={{textAlign: 'right'}}>
-                      <button
-                        type="button"
-                        className="app-icon-btn"
-                        onClick={() => {
-                          setEditing(item)
-                          setEditName(item.name)
-                          setEditParentId(item.parentId)
-                          setEditExtCode(item.externalCode)
-                          setEditReason('')
-                          setEditAttempted(false)
-                        }}
-                      >
-                        <Pencil size={13} />
-                        <span>编辑</span>
-                      </button>
+                      <div className="org-row-actions org-directory-actions">
+                        <button
+                          type="button"
+                          className="app-icon-btn"
+                          onClick={() => {
+                            setEditing(item)
+                            setEditName(item.name)
+                            setEditParentId(item.parentId)
+                            setEditExtCode(item.externalCode)
+                            setEditReason('')
+                            setEditAttempted(false)
+                          }}
+                        >
+                          <Pencil size={13} />
+                          <span>编辑</span>
+                        </button>
+                        <button type="button" className="danger-outline-button" disabled={busy}
+                          onClick={() => { setNotice(''); setDeletePreview(null); setDeleting(item) }}>
+                          <Trash2 size={13} aria-hidden="true" /> 删除
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
                 {filtered.length === 0 && (
-                  <tr><td colSpan={8} className="org-empty-cell">当前筛选条件下暂无组织机构</td></tr>
+                  <tr><td colSpan={8} className="org-empty-cell">
+                    <Building2 size={20} aria-hidden="true" />
+                    <div>{items.length ? '未找到匹配的机构，请调整筛选条件' : loading ? '正在加载组织机构' : '暂无组织机构，可在上方新增'}</div>
+                  </td></tr>
                 )}
               </tbody>
             </table>
@@ -412,7 +486,7 @@ export function OrganizationsPage() {
             <tbody>
               {tickets.map(t => (
                 <tr key={t.ticketNo}>
-                  <td><code className="org-code-chip">{t.ticketNo}</code></td>
+                  <td><code className="org-code-chip">{displayTicketNo(t.ticketNo)}</code></td>
                   <td>{t.account}</td>
                   <td>{t.reason}</td>
                   <td>

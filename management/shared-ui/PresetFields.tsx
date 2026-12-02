@@ -12,7 +12,6 @@ let cachedOrgs: string[] | null = null
 export function useOrgOptions() {
   const [orgs, setOrgs] = useState<string[]>(cachedOrgs ?? FALLBACK_ORGS)
   useEffect(() => {
-    if (cachedOrgs) return
     let active = true
     fetch('/api/organizations')
       .then(r => (r.ok ? r.json() : null))
@@ -25,10 +24,8 @@ export function useOrgOptions() {
               .filter(Boolean),
           ),
         )
-        if (names.length) {
-          cachedOrgs = names
-          setOrgs(names)
-        }
+        cachedOrgs = names
+        setOrgs(names)
       })
       .catch(() => {})
     return () => {

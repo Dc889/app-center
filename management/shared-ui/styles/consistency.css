@@ -1452,8 +1452,27 @@ input[type='checkbox'], input[type='radio'] {
 }
 @media (max-width: 1120px) {
   .org-create-grid,
-  .org-create-grid.has-parent {
+  .org-create-grid.has-parent,
+  .org-create-grid.is-placeholder,
+  .org-create-grid.is-placeholder.has-parent {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 540px) {
+  .app-main:has(main[data-view="organizations"]) .topbar {
+    flex-wrap: wrap;
+    gap: 6px;
+    min-height: 64px;
+    height: auto;
+  }
+  main[data-view="organizations"] .org-create-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  main[data-view="organizations"] .org-kpi-card {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 12px;
   }
 }
 .org-field {
@@ -1615,6 +1634,11 @@ input[type='checkbox'], input[type='radio'] {
   display: inline-flex;
   justify-content: flex-end;
   gap: 8px;
+}
+.org-directory-actions button, .org-delete-actions button {
+  height: 38px;
+  gap: 5px;
+  white-space: nowrap;
 }
 .org-btn-sm {
   height: 30px !important;

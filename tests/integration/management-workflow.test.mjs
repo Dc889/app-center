@@ -56,6 +56,75 @@ test('同一组织机构只允许一条待受理的变更工单，审批结束�
   assert.equal((await submit(orgId, '再次调整')).status, 201)
 })
 
+test('组织删除按确认范围逐级移除，受理与批准时校验范围和人员归属', async t => {
+  const app = await setup(t)
+  const admin = await app.login('li.qiang')
+  const ops = await app.login('zhou.min')
+  const path = '/api/config-tickets'
+  const orgId = 'org-l1-5'
+  const submit = (payload, cookie = admin) => app.request(path, cookie, {ticketType: 'CFG-01', reason: '整理目录', payload})
+  const remove = (id, cookie, scopeToken) => submit({operation: '删除机构', orgId: id, scopeToken}, cookie)
+  const review = (ticketNo, action = '批准', cookie = admin) => app.request(path + '/transition', cookie, {ticketNo, action})
+  const orgs = async () => (await (await app.request('/api/organizations', admin)).json()).items
+  const previewPath = `/api/organizations/${orgId}/deletion-preview`
+  const preview = async () => (await app.request(previewPath, admin)).json()
+  const add = async (parentId, level, name) => {
+    const ticket = await (await submit({operation: '新增机构', parentId, level, name})).json()
+    return (await (await review(ticket.ticketNo)).json()).appliedResult.orgId
+  }
+  assert.equal((await app.request(previewPath, ops)).status, 403)
+  assert.equal((await remove(orgId, ops)).status, 403)
+  assert.equal((await (await remove('org-l1-1')).json()).error.code, 'ORG_HAS_MEMBERS')
+  const leaf = await preview()
+  assert.equal(leaf.descendantCount, 0)
+  const request = await (await remove(orgId)).json()
+  assert.match(request.ticketNo, /^CFG-01-\d{8}-\d{4}$/)
+  assert.equal((await remove(orgId)).status, 409)
+  assert.equal((await review(request.ticketNo, '批准', ops)).status, 403)
+  assert.equal((await review(request.ticketNo, '驳回')).status, 200)
+  assert.ok((await orgs()).some(org => org.orgId === orgId))
+
+  const oldRequest = await (await remove(orgId)).json()
+  const child = await add(orgId, 2, '下级机构')
+  const grandchild = await add(child, 3, '三级测试机构')
+  const sibling = await add(orgId, 2, '并列下级')
+  const branchIds = [orgId, child, grandchild, sibling]
+  assert.equal((await (await review(oldRequest.ticketNo)).json()).error.code, 'ORG_DELETE_SCOPE_CHANGED')
+  assert.equal((await review(oldRequest.ticketNo, '驳回')).status, 200)
+  assert.equal((await (await remove(orgId, admin, leaf.scopeToken)).json()).error.code, 'ORG_DELETE_SCOPE_CHANGED')
+  assert.equal((await (await remove(orgId)).json()).error.code, 'ORG_DELETE_SCOPE_CHANGED')
+  const tree = await preview()
+  assert.equal(tree.descendantCount, 3)
+  const retry = await (await remove(orgId, admin, tree.scopeToken)).json()
+  assert.equal(retry.payload.organizationCount, 4)
+
+  const setMemberOrg = async org => {
+    const user = await app.login('chen.yu')
+    assert.equal((await app.request('/api/auth/complete-profile', user, {name: '陈宇', org})).status, 200)
+  }
+  await setMemberOrg('三级测试机构')
+  const blocked = await review(retry.ticketNo)
+  assert.equal(blocked.status, 409)
+  assert.equal((await blocked.json()).error.code, 'ORG_HAS_MEMBERS')
+  assert.equal((await orgs()).filter(org => branchIds.includes(org.orgId)).length, 4)
+  await setMemberOrg('业务一部')
+  const pendingChild = await (await submit({operation: '批量初始化占位', level: 2, parentId: orgId, batchCount: 2})).json()
+  assert.equal((await review(retry.ticketNo)).status, 200)
+  assert.equal((await (await review(pendingChild.ticketNo)).json()).error.code, 'INVALID_ORG_PARENT')
+  await app.restart()
+  const remaining = (await orgs()).map(org => org.orgId)
+  assert.deepEqual(remaining, ['org-l1-1', 'org-l1-2', 'org-l1-3', 'org-l1-4'])
+  assert.equal((await remove(orgId)).status, 404)
+  const tickets = (await (await app.request(path + '?ticketType=CFG-01', admin)).json()).items
+  const approved = tickets.find(ticket => ticket.ticketNo === retry.ticketNo)
+  assert.equal(approved.status, '已完成')
+  assert.equal(approved.appliedResult.code, '1.5')
+  assert.equal(approved.appliedResult.deletedCount, 4)
+  assert.ok(approved.appliedResult.deletedAt)
+  const next = await (await submit({operation: '新增机构', level: 1, name: '替补机构'})).json()
+  assert.equal((await (await review(next.ticketNo)).json()).appliedResult.code, '1.6')
+})
+
 test('配置申请按变更对象去重，跨账号重提返回原工单号且审批结束后可以重提', async t => {
   const app = await setup(t)
   const admin = await app.login('li.qiang')
