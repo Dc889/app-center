@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs'
 import {dispatchModuleRoute,executionContextHandlers} from './module-registry.mjs'
 import {deliveryControl} from '../../platform/delivery/public.server.mjs'
 import {executionCandidates} from './execution-candidates.mjs'
+import {catalogVisibility} from './catalog-visibility.mjs'
 import {readExecution} from '../../../runtime/execution-state.mjs'
 import {identityDirectory} from '../../platform/identity/public.server.mjs'
 import {accountWorkflows} from '../../modules/accounts/public.server.mjs'
@@ -347,9 +348,14 @@ export function managementApi(options) {
         if(value){check(value.length<=200,400,'INVALID_QUERY');query.set(key,value)}
       }
       const endpoint=parts.length?'/catalog/'+kind+'/'+encodeURIComponent(decodeURIComponent(parts[1]))+(parts.length===3?'/versions':''):'/catalog'
+      const visible = kind !== 'agent' && !action && !hasRole(identity,'operator') && !hasRole(identity,'admin')
+        ? catalogVisibility(kind, identity, configs.listOrgs(), applications.records()) : null
+      if (visible && parts.length) check(visible(decodeURIComponent(parts[1])), 403, 'ACCESS_DENIED')
       const response=await cap(endpoint+(query.size?'?'+query:''),'GET',undefined,
         ownerHeaders({command:{account:identity.account,org:demoAccounts.get(identity.account),actorRole:identity.roles[0]}}))
-      return json(res,await response.json())
+      const catalog = await response.json()
+      if (visible && !parts.length && Array.isArray(catalog.items)) catalog.items = catalog.items.filter(item => visible(item.resourceId))
+      return json(res,catalog)
     }
     if(path==='/api/execution-candidates') {
       check(req.method==='GET' && identity?.active,403,'ACCESS_DENIED')

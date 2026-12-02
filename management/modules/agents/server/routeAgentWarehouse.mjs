@@ -12,6 +12,7 @@ export async function routeAgentWarehouse(services) {
         query,
         now: (options.now ?? Date.now)(),
         identity,
+        organizations: services.listOrgs(),
         applications: applications.records(),
       })
       const current = directory.get(identity.subjectId)

@@ -1,4 +1,5 @@
 import { check } from '../../../../runtime/http.mjs'
+import {matchesOrganization, organizationLineage} from '../../../../runtime/organization-lineage.mjs'
 
 const MODE_LABELS = {
   'advanced-chat': 'Chatflow',
@@ -11,12 +12,15 @@ const MODE_LABELS = {
 export function agentWarehouseReport({
   query,
   identity,
+  organizations = [],
   applications = [],
   now = Date.now(),
 }) {
   check(identity && identity.account, 403, 'ACCESS_DENIED')
   const isUser = !identity.roles.includes('admin') && !identity.roles.includes('operator')
   const userOrg = identity.org ?? ''
+  const lineage = organizationLineage(userOrg, organizations)
+  const publications = new Map()
 
   // 仓库只收录已经办结的发布工单，不预置演示应用。
   const agentMap = new Map()
@@ -27,6 +31,10 @@ export function agentWarehouseReport({
     if (!['已完成', '待结果确认'].includes(app.status)) continue
     const targetAgentId = app.submission?.resourceId ?? app.snapshot?.resourceId
     if (!targetAgentId) continue
+    if (app.ticketType === 'AG-02') {
+      const previous = publications.get(targetAgentId)
+      if (!previous || (app.effectOrder ?? 0) >= (previous.effectOrder ?? 0)) publications.set(targetAgentId, app)
+    }
 
     if (app.ticketType === 'AG-03') {
       const set = grantsByAgent.get(targetAgentId) ?? {accounts: new Set(), orgs: new Set()}
@@ -45,7 +53,6 @@ export function agentWarehouseReport({
         const resolvedDesc = fields.scenario || fields.instructions || fields.description || '已上架发布的智能体。'
         const resolvedTags = [fields.businessLine, fields.classification].filter(Boolean)
         const resolvedMethods = Array.isArray(fields.usages) && fields.usages.length ? fields.usages : ['run', 'api']
-        const resolvedVisibleOrgs = fields.scope === 'orgs' && Array.isArray(fields.targetOrgs) ? fields.targetOrgs : []
         const rawMode = app.snapshot?.data?.mode
         const rawDifyPublic = (process.env.DIFY_PUBLIC_BASE || process.env.DIFY_WEB_BASE || '').replace(/\/+$/, '')
         const isPublicUrl = /^https?:\/\//i.test(rawDifyPublic) && !/docker-nginx|host\.docker\.internal|127\.0\.0\.1|localhost/i.test(rawDifyPublic)
@@ -61,7 +68,6 @@ export function agentWarehouseReport({
           directlyUsable: true,
           methods: resolvedMethods,
           unavailableReason: '',
-          visibleOrgs: resolvedVisibleOrgs,
           mode: MODE_LABELS[rawMode] ?? rawMode ?? 'Chatflow',
           ...(isPublicUrl ? { runUrl: `${rawDifyPublic}/app/${targetAgentId}/overview`, apiBaseUrl: `${rawDifyPublic}/v1` } : {}),
           baseSuccessCount: 0,
@@ -112,14 +118,24 @@ export function agentWarehouseReport({
   // 3. 角色可见性与组织隔离规则
   const currentAccountLower = String(identity.account || '').toLowerCase()
   let visibleAgents = Array.from(agentMap.values())
+  for (const agent of visibleAgents) {
+    const publication = publications.get(agent.id)
+    const scope = publication?.policy ?? publication?.submission?.fields
+    agent.visibleOrgs = scope?.scope === 'orgs' ? scope.targetOrgs ?? [] : []
+  }
   if (isUser) {
     visibleAgents = visibleAgents.filter((agent) => {
       if (!agent.directlyUsable) return false
-      const grant = grantsByAgent.get(agent.id)
-      if (grant && (grant.accounts.has(currentAccountLower) || (userOrg && grant.orgs.has(userOrg)))) return true
       if (String(agent.developerAccount || '').toLowerCase() === currentAccountLower) return true
-      if (!agent.visibleOrgs || agent.visibleOrgs.length === 0) return true
-      return agent.visibleOrgs.includes(userOrg)
+      const publication = publications.get(agent.id)
+      if (!publication) return false
+      const scope = publication.policy ?? publication.submission?.fields
+      if (scope?.boundaryOrgs?.length && !matchesOrganization(scope.boundaryOrgs, lineage)) return false
+      const grant = grantsByAgent.get(agent.id)
+      if (grant?.accounts.has(currentAccountLower)) return true
+      if (scope?.scope === 'accounts') return scope.targetAccounts?.includes(identity.account)
+      if (grant?.orgs.has(userOrg)) return true
+      return scope?.scope !== 'orgs' || matchesOrganization(agent.visibleOrgs, lineage)
     })
     // 用户隐藏 ticket 工单号防越权
     for (const agent of visibleAgents) {

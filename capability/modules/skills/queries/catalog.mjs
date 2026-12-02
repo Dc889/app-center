@@ -1,4 +1,6 @@
 import {check, json} from '../../../../runtime/http.mjs'
+import {matchesOrganization, organizationLineage} from '../../../../runtime/organization-lineage.mjs'
+import {fetchOrgItems} from '../../../platform/catalog/public.mjs'
 
 function canWithdraw(item, identity) {
   if (!item || !['available', 'approved'].includes(item.status)) return false
@@ -24,17 +26,19 @@ function entryActions(item, identity, requestedAction) {
   return actions
 }
 
-export async function listCatalog({req, res, skill, query, identity}) {
+export async function listCatalog({req, res, skill, query, identity, clients}) {
   const action = query.get('action')
   const q = (query.get('q') ?? '').trim().toLowerCase()
   const org = identity?.org ?? decodeURIComponent(req.headers['x-org'] ?? '')
   const caller = identity ?? {account: req.headers['x-account'] ?? '', org, role: req.headers['x-role'] ?? ''}
 
   const {items} = await (await skill('/skills')).json()
+  const needsHierarchy = !action && org && items.some(item => item.orgs?.length && !item.orgs.includes(org))
+  const lineage = organizationLineage(org, needsHierarchy ? await fetchOrgItems(clients) : [])
   const filtered = items
     .filter(item => {
       if (action === 'withdraw_skill') return canWithdraw(item, caller)
-      return item.status !== 'withdrawn' && visibleToOrg(item, org)
+      return item.status !== 'withdrawn' && (!item.orgs?.length || matchesOrganization(item.orgs, lineage))
     })
     .filter(item => !q || (item.name + item.resourceId).toLowerCase().includes(q))
 
